@@ -1,6 +1,6 @@
-# DBRE RAG Assistant: Multi-Backend Guardrailed Vector RAG
+# DBRE Incident Agent
 
-> **Status: v1.0 (tag `v1.0-assistant`, 2026-12-08).** This repo was renamed from `ai-agentic-workflows`; GitHub redirects the old links. It is the hand-built version of the assistant and now receives fixes only. The agent work (LangGraph incident flow, read-only MCP server, LangSmith evals, the Terraform database guardian) continues in [`dbre-incident-agent`](https://github.com/sibashish/dbre-incident-agent), which starts from this repo's history.
+> **Status: started 2026-12-08, work in progress.** This repo starts from the full history of [`dbre-rag-assistant`](https://github.com/sibashish/dbre-rag-assistant) at tag `v1.0-assistant`, the hand-built guardrailed RAG assistant described below. Planned here: the incident flow as a LangGraph graph next to the hand-built one (same golden evals), a read-only MCP server (`search_incidents`, `run_readonly_query`, diagnostics; no write, approve or apply tools), LangSmith tracing and evaluators, and a Terraform database guardian with human approval. Until those land, everything below describes the inherited v1.0 code. The DBRE toolbox image is built from `dbre-rag-assistant`; its CI workflow is not part of this repo.
 
 A Python and cloud-infrastructure toolkit for **multi-table guardrailed Retrieval-Augmented Generation (RAG)**. The same RAG pipeline runs against three interchangeable vector backends:
 
@@ -10,7 +10,7 @@ A Python and cloud-infrastructure toolkit for **multi-table guardrailed Retrieva
 | `aurora` | AWS Aurora PostgreSQL 16 + `pgvector` (Terraform) | Password from Secrets Manager, `sslmode=verify-full` with the RDS global CA bundle |
 | `pinecone` | Pinecone Serverless (768-dim, cosine) | `PINECONE_API_KEY`; each table maps to a namespace |
 
-The relevance gate and answer synthesis can run on **Gemini or Claude** (`--llm-provider gemini|claude`), both behind the same fallback wrapper contract. Embeddings always use Gemini (Claude has no embedding model). A golden-set **eval suite** (`evals/`) measures the gate on either provider. The repo also ships a hardened **DBRE toolbox** container image built by GitHub Actions, and a Kubernetes pod manifest for running it on EKS.
+The relevance gate and answer synthesis can run on **Gemini or Claude** (`--llm-provider gemini|claude`), both behind the same fallback wrapper contract. Embeddings always use Gemini (Claude has no embedding model). A golden-set **eval suite** (`evals/`) measures the gate on either provider. The repo also ships a hardened **DBRE toolbox** container image (built by GitHub Actions in `dbre-rag-assistant`), and a Kubernetes pod manifest for running it on EKS.
 
 ## Architecture
 
@@ -232,7 +232,7 @@ Details, the full metric list and step-by-step run instructions are in [`docs/ll
 ## Repository Structure
 
 ```text
-dbre-rag-assistant/
+dbre-incident-agent/
 ├── vectordb_rag_troubleshooting.py   # Multi-table guardrailed RAG agent + backend dispatchers (--db-target)
 ├── seed.py                           # Non-interactive seeding per backend (--reset, --check)
 ├── seed_data.py                      # 22 Jira-style tickets + 8 Confluence-style playbooks, and their fingerprint
@@ -255,7 +255,6 @@ dbre-rag-assistant/
 ├── terraform/
 │   ├── modules/aurora-pgvector/      # Aurora cluster, subnet group, SG, parameter group
 │   └── environments/dev/             # Dev env: S3 remote state, assume-role, FinOps tags
-├── .github/workflows/build-dbre-toolbox.yml  # Build, smoke-test & push multi-arch toolbox image
 ├── certs/global-bundle.pem           # AWS RDS global CA bundle (verify-full TLS)
 ├── docs/                             # Runbooks & architecture guides
 ├── requirements.txt
@@ -266,8 +265,8 @@ dbre-rag-assistant/
 
 ### 1. Environment
 ```bash
-git clone https://github.com/sibashish/dbre-rag-assistant.git
-cd dbre-rag-assistant
+git clone https://github.com/sibashish/dbre-incident-agent.git
+cd dbre-incident-agent
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -398,6 +397,8 @@ docker compose --profile tools run --rm dbre-toolbox   # uses ~/.aws read-only; 
 ```
 
 ### CI/CD (`.github/workflows/build-dbre-toolbox.yml`)
+
+This workflow lives in [`dbre-rag-assistant`](https://github.com/sibashish/dbre-rag-assistant), which builds and pushes the image; it is not part of this repo.
 **Triggers:**
 - A push to `main` that touches `docker/dbre-toolbox/**`, the CA bundle or the workflow file.
 - A weekly cron (Mondays 06:00 UTC). This run uses `no-cache` so base-OS security patches get picked up.
