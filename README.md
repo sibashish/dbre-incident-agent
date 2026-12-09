@@ -423,6 +423,7 @@ kubectl exec -it -n database-ops dbre-ops-toolbox -- python3 /opt/dbre/db_connec
 | Guide | Topic |
 | :--- | :--- |
 | [`rag-architecture-blueprint.md`](docs/rag-architecture-blueprint.md) | RAG architecture design |
+| [`design-ingestion-retrieval-evaluation.md`](docs/design-ingestion-retrieval-evaluation.md) | Design for the agent: real-source incremental ingestion, two-tenant isolation, per-category retrieval, evaluation, LangGraph, MCP and the web UI |
 | [`llm-evals-guide.md`](docs/llm-evals-guide.md) | How this repo's gate eval works, the lessons learned, and how to run it step by step |
 | [`rerankers-explained.md`](docs/rerankers-explained.md) | the bge cross-encoder for Jira candidates (design, results, Hugging Face setup), and other accuracy techniques |
 | [`claude_code_cheatsheet.md`](docs/claude_code_cheatsheet.md) | Claude Code setup, commands, techniques, parallel work, MCP and GitHub |
@@ -430,3 +431,7 @@ kubectl exec -it -n database-ops dbre-ops-toolbox -- python3 /opt/dbre/db_connec
 | [`terraform-aurora-pgvector-runbook.md`](docs/terraform-aurora-pgvector-runbook.md) | End-to-end Aurora provisioning runbook |
 | Aurora day-2 labs, FinOps (stop/start/destroy) and IAM AssumeRole guidance | Moved to the separate `cloud-db-terraform` repo. They run against the cluster this repo's `terraform/` creates. |
 | [`docker-dbre-toolbox-and-cicd.md`](docs/docker-dbre-toolbox-and-cicd.md) | Toolbox image & CI/CD pipeline |
+
+## Licence
+
+All rights reserved. This repository is shared for portfolio review only; see [`LICENSE`](LICENSE).

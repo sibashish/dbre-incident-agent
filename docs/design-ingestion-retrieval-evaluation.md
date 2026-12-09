@@ -1,15 +1,15 @@
 # Design: real-source ingestion, multi-tenant retrieval and evaluation
 
-Status: **draft for review**, 2026-12-08 (updated 2026-12-09: Word, Excel and Google Sheets, section 3.5; collections, ServiceNow and per-category answers, sections 2b and 3.6). Tracker items: E-023 (real Jira and Confluence), E-015 / E-016 / E-022 (LangSmith tracing, datasets, RAG-triad judges), E-017 (LangGraph flow), E-018 (deployment), plus the standing requirements (real incremental ingestion, two-tenant isolation, cost logging, monitoring).
+Status: **draft for review**, 2026-12-08 (updated 2026-12-09: collections and per-category answers, sections 2b and 3.5; user-set page sizes and /more, section 2b.1). Tracker items: E-023 (real Jira and Confluence), E-015 / E-016 / E-022 (LangSmith tracing, datasets, RAG-triad judges), E-017 (LangGraph flow), E-018 (deployment), plus the standing requirements (real incremental ingestion, two-tenant isolation, cost logging, monitoring).
 
-This repo is the last public project before the private, generalised product. It should show, end to end, how a production RAG agent is built: real sources, incremental sync, tenant isolation, a measured retrieval pipeline, an LLM gate, evaluation that runs offline and in production, and the LangChain stack where it helps. Every component is a plain Python function with a config object, so models and parameters can be swapped without touching the flow, and each choice is backed by an eval rather than a guess.
+This repo should show, end to end, how a production RAG agent is built: real sources, incremental sync, tenant isolation, a measured retrieval pipeline, an LLM gate, evaluation that runs offline and in production, and the LangChain stack where it helps. Every component is a plain Python function with a config object, so models and parameters can be swapped without touching the flow, and each choice is backed by an eval rather than a guess.
 
 ---
 
 ## 1. Goals and non-goals
 
 **Goals**
-1. Ingest real Jira, ServiceNow, Confluence and Google Drive content (Google Docs and Sheets, Word and Excel files) for **two simulated customers (tenants)**, first as a full load and then incrementally (changes, obsolete documents, deletes).
+1. Ingest real Jira, Confluence and Google Docs content for **two simulated customers (tenants)**, first as a full load and then incrementally (changes, obsolete documents, deletes).
 2. Keep each tenant's data unreadable by the other at every layer: source credentials, storage, retrieval, traces, MCP tools; prove it with tests.
 3. Separate, swappable steps: fetch → normalise → chunk → embed → store → retrieve → rerank → gate → answer → check.
 4. Retrieval strategy as a parameter: fixed chunks, sentence window or auto-merging, chosen by evaluation on real documents.
@@ -19,8 +19,8 @@ This repo is the last public project before the private, generalised product. It
 
 **Non-goals (here)**
 - Write actions on Jira, Confluence or databases (read-only throughout; actions belong to the later operations agent, E-025).
-- Slack ingestion (same connector pattern; add after the three sources work).
-- A UI beyond the CLI and LangGraph Studio.
+- Other sources (the connector contract in 3.2 is the extension point).
+- A full web application: the browser interface stays a lightweight demo (section 12a).
 
 ---
 
@@ -30,9 +30,8 @@ This repo is the last public project before the private, generalised product. It
 flowchart LR
   subgraph Sources["Sources (per tenant)"]
     J[Jira Cloud]
-    SN[ServiceNow]
     C[Confluence Cloud]
-    G[Google Drive: Docs, Sheets, Word, Excel]
+    G[Google Docs]
   end
   subgraph Ingest["Ingestion job (plain Python, scheduled)"]
     F[fetch + normalise] --> O{obsolete or deleted?}
@@ -46,10 +45,10 @@ flowchart LR
     QD[(Qdrant, later)]
   end
   subgraph Query["Query flow (LangGraph)"]
-    Q[symptom] --> RT["retrieve per category: tickets, how-to, supporting, spreadsheets"] --> RR[rerank + narrow per category] --> GT{RelevanceCheck gate}
+    Q[symptom] --> RT["retrieve per category: tickets, how-to, supporting"] --> RR[rerank + narrow per category] --> GT{RelevanceCheck gate}
     GT -- off-topic --> X[reject]
     GT --> GS[summary of internal findings] --> GC[groundedness check, local model]
-    GT --> S1[relevant tickets / how-to / spreadsheets / supporting, verbatim]
+    GT --> S1[relevant tickets / how-to / supporting, verbatim]
     Q --> S2[general outside knowledge, symptom only]
   end
   Sources --> F
@@ -80,7 +79,7 @@ The rules come from the shared standards in `Preparation/02-git-and-python-dsa/p
 
 ### 2b. Query flow (`app/run_query.py`)
 
-Each kind of record has its own retrieval function and its own section in the answer (collections in section 3.6). Every category is searched with a generous `fetch_k`, then narrowed on its own: reranked, cut by score, capped. A category can end up with many items (past tickets), one or two (standards) or none, and the answer says so.
+Each kind of record has its own retrieval function and its own section in the answer (collections in section 3.5). Every category is searched with a generous `fetch_k`, then narrowed on its own: reranked, cut by score, capped. A category can end up with many items (past tickets), one or two (standards) or none, and the answer says so.
 
 ```python
 def run_query(tenant_id: str, cfg: AppConfig) -> None:
@@ -91,10 +90,9 @@ def run_query(tenant_id: str, cfg: AppConfig) -> None:
     engine = detect_engine(symptom, families=cfg.retrieval.engine_families)     # None if 0 or 2+ engines named
 
     # ── 2. Retrieve: one function per category, each with its own fetch_k ────
-    ticket_hits      = query_ticket_history(tenant, symptom, engine=engine, cfg=cfg.search.tickets)          # kb_tickets: Jira + ServiceNow
+    ticket_hits      = query_ticket_history(tenant, symptom, engine=engine, cfg=cfg.search.tickets)          # kb_tickets: Jira
     how_to_hits      = query_how_to_documents(tenant, symptom, engine=engine, cfg=cfg.search.how_to)         # kb_documents: runbooks, procedures, standards
     supporting_hits  = query_supporting_documents(tenant, symptom, engine=engine, cfg=cfg.search.supporting) # kb_documents: architecture, postmortems, notes
-    spreadsheet_hits = query_spreadsheet_rows(tenant, symptom, engine=engine, cfg=cfg.search.spreadsheets)   # kb_spreadsheets: rows + sheet summaries
 
     # ── 3. Rerank each category ───────────────────────────────────────────────
     if cfg.rerank.tickets.enabled:        # on: ranks the right ticket first in every golden case
@@ -103,30 +101,29 @@ def run_query(tenant_id: str, cfg: AppConfig) -> None:
         how_to_hits = rerank_with_cross_encoder(symptom, how_to_hits, cfg=cfg.rerank.how_to)
     if cfg.rerank.supporting.enabled:     # on until an eval says otherwise
         supporting_hits = rerank_with_cross_encoder(symptom, supporting_hits, cfg=cfg.rerank.supporting)
-    if cfg.rerank.spreadsheets.enabled:   # on: row text is short; the header context helps the cross-encoder
-        spreadsheet_hits = rerank_with_cross_encoder(symptom, spreadsheet_hits, cfg=cfg.rerank.spreadsheets)
 
     # ── 4. Narrow each category: score floor, relative cut-off, cap (can be 0) ─
-    ticket_hits      = narrow_candidates(ticket_hits, cfg=cfg.narrow.tickets)          # e.g. up to 5
-    how_to_hits      = narrow_candidates(how_to_hits, cfg=cfg.narrow.how_to)           # e.g. up to 2
-    supporting_hits  = narrow_candidates(supporting_hits, cfg=cfg.narrow.supporting)   # e.g. up to 3
-    spreadsheet_hits = narrow_candidates(spreadsheet_hits, cfg=cfg.narrow.spreadsheets) # e.g. up to 3
+    #       kept → gate and summary; reserve → ranked extras for "/more" (section 2b.1)
+    ticket_hits, ticket_reserve           = narrow_candidates(ticket_hits, cfg=cfg.narrow.tickets)
+    how_to_hits, how_to_reserve           = narrow_candidates(how_to_hits, cfg=cfg.narrow.how_to)
+    supporting_hits, supporting_reserve   = narrow_candidates(supporting_hits, cfg=cfg.narrow.supporting)
+    reserves = Reserves(tickets=ticket_reserve, how_to=how_to_reserve, supporting=supporting_reserve)
 
     # ── 5. Context relevance per item (RAG triad, retrieval side) ─────────────
     if cfg.triad.on_retrieval:            # off: the reranker, the cut-offs and the gate already judge relevance
         retrieval_verdicts = check_context_relevance_per_item(
-            symptom, ticket_hits + how_to_hits + supporting_hits + spreadsheet_hits,
+            symptom, ticket_hits + how_to_hits + supporting_hits,
             cfg=cfg.judges.context_relevance)
         log_verdicts(tenant, retrieval_verdicts, step="retrieval")
 
     # ── 6. Relevance gate: valid DB issue? which items in each category? ──────
     gate = check_relevance_gate(symptom, tickets=ticket_hits, how_to=how_to_hits,
-                                supporting=supporting_hits, spreadsheets=spreadsheet_hits, cfg=cfg.gate)
+                                supporting=supporting_hits, cfg=cfg.gate)
     if not gate.is_valid_db_issue:
         display_rejection(gate)
         return
     approved = select_approved_records(gate, tickets=ticket_hits, how_to=how_to_hits,
-                                       supporting=supporting_hits, spreadsheets=spreadsheet_hits)  # ApprovedRecords, per category
+                                       supporting=supporting_hits)  # ApprovedRecords, per category
 
     # ── 7. Generate ───────────────────────────────────────────────────────────
     summary = None
@@ -142,37 +139,39 @@ def run_query(tenant_id: str, cfg: AppConfig) -> None:
     if should_sample(cfg.triad.guidance_sample_rate):   # 10%: LLM judge, too costly for every answer
         guidance_verdict = check_answer_relevance(symptom, guidance.text, cfg=cfg.judges.answer_relevance)
 
-    # ── 9. Compose and show, one section per category ─────────────────────────
-    response = compose_answer(approved=approved, summary=summary, summary_verdict=summary_verdict,
+    # ── 9. Compose and show, one section per category, first page only ───────
+    display_limits = resolve_display_limits(cfg.display, cli_overrides=cfg.cli.display)   # YAML → CLI flags → /show
+    pages = paginate_sections(approved, reserves, limits=display_limits)                  # what is shown now, what is left
+    response = compose_answer(pages=pages, summary=summary, summary_verdict=summary_verdict,
                               guidance=guidance, guidance_verdict=guidance_verdict, cfg=cfg.display)
     display_response(response, cfg=cfg.display)
+    if cfg.display.ask_before_more and pages.has_more():   # off: one prompt per section slows an incident; use /more
+        pages = offer_more_items(pages, prompt="Show more relevant {section}? [y/N] ", cfg=cfg.display)
     log_usage(tenant, feature="query", steps=collect_step_usage())
 
     # ── 10. Follow-up loop (section 2d) ───────────────────────────────────────
-    history = start_history(symptom, response, max_messages=cfg.conversation.max_messages)
+    session = start_session(symptom, response, pages, max_messages=cfg.conversation.max_messages)
     while True:
-        followup = ask_followup(prompt="Follow-up (/help, exit): ")
+        followup = ask_followup(prompt="Follow-up (/more, /show, /help, exit): ")
         if followup.kind == "exit":
             break
-        reply = answer_followup(tenant, followup, history, approved, cfg)
+        reply, session = answer_followup(tenant, followup, session, cfg)
         display_response(reply, cfg=cfg.display)
-        history = add_to_history(history, followup, reply, max_messages=cfg.conversation.max_messages)
 ```
 
-The four `query_*` functions are thin, named wrappers over one shared `query_vector_db()` (section 6): each fixes its collection and category filter, so the entry point says what is being searched while the search code exists once.
+The three `query_*` functions are thin, named wrappers over one shared `query_vector_db()` (section 6): each fixes its collection and category filter, so the entry point says what is being searched while the search code exists once.
 
 **What the engineer sees** (`compose_answer`, in this order):
 
 | # | Section | Content | Empty case |
 |---|---|---|---|
-| 1 | **Summary of internal findings** | grounded summary with citations (`[DBRE-104]`, `[INC0012345]`, `[STD-CONN-01]`, `[inventory.xlsx › Prod PG › row 14]`), groundedness score shown | hidden if nothing was approved or the groundedness check fails ("see the references below") |
-| 2 | **Relevant tickets** (Jira, ServiceNow) | key, title, status, resolution excerpt, link; open tickets and stale ones flagged | "No similar past tickets found" |
+| 1 | **Summary of internal findings** | grounded summary with citations (`[DBRE-104]`, `[STD-CONN-01]`), groundedness score shown | hidden if nothing was approved or the groundedness check fails ("see the references below") |
+| 2 | **Relevant tickets** (Jira) | key, title, status, resolution excerpt, link; open tickets and stale ones flagged; ends with "+4 more related tickets: `/more tickets`" when there are more | "No similar past tickets found" |
 | 3 | **Relevant how-to documents** (runbooks, procedures, standards) | title, category tag, owner, last updated, link, excerpt | "No how-to document found: consider writing one" |
-| 4 | **Relevant spreadsheets** | file › sheet › row, the row as `Column: value`, link or path | "No matching spreadsheet rows" |
-| 5 | **Relevant supporting documents** (architecture, postmortems, notes) | title, link, excerpt | "None" |
-| 6 | **General outside knowledge** (AI, unverified) | the symptom-only LLM answer, clearly labelled as not from internal records | always shown |
+| 4 | **Relevant supporting documents** (architecture, postmortems, notes) | title, link, excerpt | "None" |
+| 5 | **General outside knowledge** (AI, unverified) | the symptom-only LLM answer, clearly labelled as not from internal records | always shown |
 
-Sections 2–5 are printed verbatim from the records, never rewritten by the LLM. Empty sections stay visible as one line (`cfg.display.show_empty_sections: true`): knowing there is **no** past ticket or **no** runbook is useful during an incident, and a missing runbook is a documentation gap worth reporting. The summary comes first because it is the fastest thing to read; the evidence follows, so every cited ID can be checked.
+Sections 2–4 are printed verbatim from the records, never rewritten by the LLM. Empty sections stay visible as one line (`cfg.display.show_empty_sections: true`): knowing there is **no** past ticket or **no** runbook is useful during an incident, and a missing runbook is a documentation gap worth reporting. The summary comes first because it is the fastest thing to read; the evidence follows, so every cited ID can be checked.
 
 The config objects make every parameter visible and named in one file. From `config/default.yaml`:
 
@@ -199,21 +198,14 @@ search:
     fetch_k: 10
     token_budget: 1000
     filters: {lifecycle: active, categories: [supporting]}
-  spreadsheets:                  # query_spreadsheet_rows → kb_spreadsheets
-    search_mode: hybrid          # exact names (cluster IDs, hosts) matter: keep the keyword side
-    alpha: 0.4
-    fetch_k: 15
-    filters: {lifecycle: active}
 rerank:
   tickets:      {enabled: true,  model: BAAI/bge-reranker-v2-m3, revision: <pinned>, device: cpu}
   how_to:       {enabled: false, model: BAAI/bge-reranker-v2-m3, revision: <pinned>, device: cpu}
   supporting:   {enabled: true,  model: BAAI/bge-reranker-v2-m3, revision: <pinned>, device: cpu}
-  spreadsheets: {enabled: true,  model: BAAI/bge-reranker-v2-m3, revision: <pinned>, device: cpu}
-narrow:                          # applied per category after reranking; max_items is a cap, not a quota
-  tickets:      {min_score: 0.30, relative_cutoff: 0.5, max_items: 5}
-  how_to:       {min_score: 0.30, relative_cutoff: 0.5, max_items: 2}
-  supporting:   {min_score: 0.35, relative_cutoff: 0.5, max_items: 3}
-  spreadsheets: {min_score: 0.35, relative_cutoff: 0.6, max_items: 3}
+narrow:                          # per category after reranking; max_items is a cap, not a quota
+  tickets:      {min_score: 0.30, relative_cutoff: 0.5, max_items: 5, reserve_max: 15}
+  how_to:       {min_score: 0.30, relative_cutoff: 0.5, max_items: 2, reserve_max: 5}
+  supporting:   {min_score: 0.35, relative_cutoff: 0.5, max_items: 3, reserve_max: 5}
 triad:
   on_retrieval: false
   on_summary: true
@@ -224,6 +216,13 @@ judges:
   context_relevance:  {provider: claude, model: claude-haiku-5-5, prompt_version: v1, threshold: 2}
 display:
   show_empty_sections: true
+  page_size:                     # how many items each section shows at once (user-adjustable, 2b.1)
+    tickets: 3
+    how_to: 2
+    supporting: 2
+  ask_before_more: false         # true: prompt "Show more relevant tickets? [y/N]" after the answer
+  gate_on_more: true             # reserve items go through the gate before they are shown
+  regenerate_summary_on_more: false   # true: the summary is rebuilt to include newly shown items
 ```
 
 **How narrowing works** (`narrow_candidates`): keep items whose reranker score is at least `min_score` **and** at least `relative_cutoff` × the best score in that category, then cap at `max_items`. The relative cut-off adapts the count: one clear match returns one item, several similar tickets return several. Scores are cross-encoder scores (comparable across queries); for a category with reranking off, the thresholds apply to the vector score and are set separately. The starting values above are guesses to be **calibrated with the eval set** (precision and recall per category at each threshold), not tuned by hand.
@@ -237,12 +236,40 @@ how_to_hits = query_how_to_documents(tenant, symptom, engine=engine,
                                                       filters={"lifecycle": "active", "categories": ["how_to", "standard"]}))
 ```
 
+### 2b.1 How many items are shown, and showing more
+
+Three numbers, kept separate because they answer different questions:
+
+| Setting | Question it answers | Default (tickets) | Who changes it |
+|---|---|---|---|
+| `narrow.max_items` | how many candidates are good enough to send to the gate and the summary | 5 | the eval (quality and cost) |
+| `narrow.reserve_max` | how many more ranked candidates (above `min_score`) to keep for "show more" | 15 | config |
+| `display.page_size` | how many the engineer sees at once in each section | 3 | **the user** |
+
+**The user controls the page size at three levels**, each overriding the one before:
+1. `config/default.yaml` (`display.page_size`): the team default.
+2. CLI flags for one run: `--show tickets=5,how_to=3` (or `--show-all 5`).
+3. During the session: `/show tickets 8` changes it for the rest of the conversation and redisplays that section.
+
+**Showing more.** Each section with more items ends with a hint line, for example `+4 more related tickets: /more tickets`. The commands:
+- `/more tickets` (or `/more how_to`, `/more supporting`) shows the next page of that section;
+- `/more` shows the next page of every section that has more;
+- the hint disappears when a section is exhausted ("no more related tickets").
+
+Where the next items come from: first the gate-approved items beyond the page size, then the **reserve** (ranked candidates that passed the score floor but not the cap). Reserve items have not been through the gate, so with `display.gate_on_more: true` (default) they are checked in one small gate call before they are shown; with it off they are shown marked "not checked". Nothing is fetched again from the store, so `/more` is fast and the order is stable. If a user asks for more than the reserve holds, `/more tickets --search` runs a wider search for that category only (larger `fetch_k`, excluding what was already shown).
+
+**Prompt or hint?** An interactive prompt after the answer ("Show more relevant tickets? [y/N]", `display.ask_before_more`) is designed but **off by default**: during an incident a question per section slows the engineer down, while a hint line costs nothing and `/more` is always available. Teams that prefer the prompt switch it on.
+
+**The summary and "show more".** The summary of internal findings is built from the approved items at answer time. Newly shown items are listed but don't change the summary unless `display.regenerate_summary_on_more` is on or the user types `/summary`, which rebuilds it from everything shown so far (and re-runs the groundedness check).
+
+Paging state (what each section has shown, what remains) lives in the session (`IncidentSession` in the CLI, the checkpointed graph state in LangGraph), so it survives follow-up questions.
+
 ### 2c. Ingestion flow (`app/run_ingestion.py`)
 
 ```python
 def run_ingestion(tenant_id: str, source: str, mode: str, cfg: AppConfig) -> SyncReport:
     tenant = load_tenant(tenant_id, cfg=cfg.tenancy)
-    connector = build_connector(source, cfg=cfg.sources[source])        # jira | servicenow | confluence | gdrive | msgraph
+    connector = build_connector(source, cfg=cfg.sources[source])        # jira | confluence | gdoc
 
     # ── 1. Fetch what is new or changed ───────────────────────────────────────
     if mode == "seed":
@@ -257,7 +284,7 @@ def run_ingestion(tenant_id: str, source: str, mode: str, cfg: AppConfig) -> Syn
         retired_docs += find_deleted_by_reconciliation(tenant, connector, cfg=cfg.lifecycle)
 
     # ── 3. Normalise and skip unchanged ───────────────────────────────────────
-    docs = normalise_documents(source_docs, cfg=cfg.normalise)          # ADF, XHTML, docx, xlsx, Sheets → text + tables, hash
+    docs = normalise_documents(source_docs, cfg=cfg.normalise)          # ADF / XHTML → markdown, content hash
     docs = classify_document_category(docs, cfg=cfg.categories)         # how_to | standard | supporting (rules first)
     changed_docs = skip_unchanged_documents(tenant, docs)               # same content_hash → no re-embedding
 
@@ -265,7 +292,7 @@ def run_ingestion(tenant_id: str, source: str, mode: str, cfg: AppConfig) -> Syn
     chunks = chunk_documents(changed_docs, cfg=cfg.chunking)            # keeps sentence indexes and parent IDs
     embedded_chunks = embed_chunks(chunks, cfg=cfg.embedding)           # one model per store, cached
     register_sources(tenant, changed_docs, cfg=cfg.store)               # kb_sources: lifecycle, hash, locator
-    stored_count = store_chunks(tenant, embedded_chunks, cfg=cfg.store) # each chunk to kb_tickets / kb_documents / kb_spreadsheets by type
+    stored_count = store_chunks(tenant, embedded_chunks, cfg=cfg.store) # each chunk to kb_tickets or kb_documents by type
 
     # ── 5. Apply lifecycle and finish ─────────────────────────────────────────
     retired_count = apply_lifecycle(tenant, retired_docs, cfg=cfg.store)  # obsolete → soft delete, deleted → remove
@@ -284,9 +311,21 @@ def run_ingestion(tenant_id: str, source: str, mode: str, cfg: AppConfig) -> Syn
 A follow-up is one of four kinds. Explicit commands are the default (predictable, easy to test); letting the LLM pick tools is a designed alternative.
 
 ```python
-def answer_followup(tenant, followup, history, approved, cfg) -> Reply:
-    if followup.kind == "search":                      # /search <text> → steps 2–8 again with new text
-        return rerun_retrieval(tenant, followup.text, cfg)
+def answer_followup(tenant, followup, session, cfg) -> tuple[Reply, IncidentSession]:
+    if followup.kind == "more":                        # /more [section] [--search] → next page (section 2b.1)
+        page, session = show_next_page(tenant, session, section=followup.arg,
+                                       widen_search=followup.wants_search, cfg=cfg.display)
+        return compose_page_reply(page), session
+    if followup.kind == "show":                        # /show tickets 8 → new page size, redisplay that section
+        session = set_page_size(session, section=followup.arg, size=followup.number)
+        return compose_page_reply(current_page(session, section=followup.arg)), session
+    if followup.kind == "summary":                     # /summary → rebuild from everything shown so far
+        return rebuild_summary(tenant, session, cfg=cfg.answer.grounded_summary), session
+    if followup.kind == "search":                      # /search <text> → steps 2–9 again with new text
+        return rerun_retrieval(tenant, followup.text, session, cfg)
+
+    history = session.history
+    approved = session.approved
 
     if followup.kind == "chat":                        # plain question about this incident
         answer = answer_from_history(followup.text, history, cfg=cfg.answer.followup)
@@ -296,8 +335,8 @@ def answer_followup(tenant, followup, history, approved, cfg) -> Reply:
         return compose_reply(answer, verdict=verdict)
 
     # Live state through MCP, with the tenant's own credentials, read-only tools only
-    if followup.kind == "live_ticket":                 # /ticket DBRE-104 or /ticket INC0012345
-        live_item = fetch_live_ticket(tenant, ticket_key=followup.arg, cfg=cfg.mcp)   # routes to Atlassian or ServiceNow by key
+    if followup.kind == "live_ticket":                 # /ticket DBRE-104
+        live_item = fetch_live_ticket(tenant, ticket_key=followup.arg, cfg=cfg.mcp.atlassian)
     elif followup.kind == "live_confluence":           # /confluence STD-CONN-01
         live_item = fetch_live_page(tenant, page_ref=followup.arg, cfg=cfg.mcp.atlassian)
     elif followup.kind == "live_db":                   # /db status <target>
@@ -318,9 +357,10 @@ def answer_followup(tenant, followup, history, approved, cfg) -> Reply:
 ```
 
 Notes:
-- `fetch_live_ticket`, `fetch_live_page` and `fetch_db_health` each wrap one MCP tool call (Atlassian `getJiraIssue` or a ServiceNow ticket tool, `getConfluencePage`, our `db_health`), opened with the **tenant's** credentials; the arguments cannot name another tenant. If no ServiceNow MCP server is available to the tenant, our own MCP server exposes a read-only `get_servicenow_ticket` tool over the Table API.
+- `fetch_live_ticket`, `fetch_live_page` and `fetch_db_health` each wrap one MCP tool call (Atlassian `getJiraIssue` and `getConfluencePage`, our `db_health`), opened with the **tenant's** credentials; the arguments cannot name another tenant.
 - `/db` reaches only read-only diagnostic tools on our own MCP server (the toolkit functions); no write tool exists.
 - Raw live content is always shown as it came back; the LLM summary is optional, labelled, and checked for groundedness against that content.
+- Every branch returns `(reply, session)`; the session carries the history, the approved items and the paging state, so `/more` and `/show` work at any point in the conversation (the remaining `return compose_reply(...)` lines above are shortened for reading).
 
 ---
 
@@ -331,14 +371,13 @@ Notes:
 | | Tenant A | Tenant B |
 |---|---|---|
 | Atlassian | free Cloud site `acme-dbre.atlassian.net` (Jira + Confluence) | free Cloud site `globex-dbre.atlassian.net` |
-| ServiceNow | free personal developer instance (account 1) | personal developer instance (account 2); one instance per account, hibernates when idle: check current terms |
-| Google | Drive folder shared with service account `sa-acme` (Docs, Sheets, uploaded `.docx` / `.xlsx`) | folder shared with `sa-globex` |
+| Google | Drive folder shared with service account `sa-acme` (Google Docs) | folder shared with `sa-globex` |
 | Secrets | `dbre-agent/acme/*` in Secrets Manager | `dbre-agent/globex/*` |
 | KMS | key `alias/dbre-agent-acme` | key `alias/dbre-agent-globex` |
 
 Two separate Atlassian sites (the free plan allows up to 10 users each) give each tenant its own credentials and data, which is what a real deployment looks like. One site with two projects would be cheaper to set up but would not test credential separation.
 
-**Populating the sources.** `tools/populate_sources.py` writes the existing `seed_data.py` tickets and playbooks into each tenant's Jira and Confluence (and a few Google Docs, Sheets, `.docx` and `.xlsx` files in Drive) through the APIs, with different variants per tenant and one **canary record** per tenant (a unique phrase only that tenant has). "Seeding" then means ingestion from the real sources; `seed_data.py` stays as the fixture that fills them and as the offline test data.
+**Populating the sources.** `tools/populate_sources.py` writes the existing `seed_data.py` tickets and playbooks into each tenant's Jira and Confluence (and a few Google Docs) through the APIs, with different variants per tenant and one **canary record** per tenant (a unique phrase only that tenant has). "Seeding" then means ingestion from the real sources; `seed_data.py` stays as the fixture that fills them and as the offline test data.
 
 ### 3.2 Connector contract (one module per source)
 
@@ -360,12 +399,11 @@ Connectors only fetch and classify; chunking, embedding, storing and cursor upda
 class SourceDocument:
     doc_id: str            # stable: "<tenant>:<source>:<native id>", e.g. "acme:jira:DBRE-104"
     tenant_id: str
-    source: Literal["jira", "servicenow", "confluence", "gdrive", "msgraph", "fileshare"]
-    content_type: str      # "jira_issue", "snow_incident", "snow_kb_article", "confluence_page", "gdoc", "gsheet", "docx", "xlsx", ...
-    category: str          # tickets: ticket type; documents: how_to | standard | supporting (section 3.6)
+    source: Literal["jira", "confluence", "gdoc"]
+    content_type: str      # "jira_issue", "confluence_page", "gdoc"
+    category: str          # tickets: issue type; documents: how_to | standard | supporting (section 3.5)
     title: str
     body_text: str         # converted to plain text / markdown
-    tables: list[Table]    # spreadsheets and document tables: sheet name, header, rows (section 3.5)
     url: str
     updated_at: datetime
     content_hash: str      # sha256 of title + body + embedded metadata; unchanged hash = skip re-embedding
@@ -378,9 +416,8 @@ class SourceDocument:
 | Source | Full load | Incremental | Body format → text | Deletes |
 |---|---|---|---|---|
 | Jira Cloud (REST v3) | `POST /rest/api/3/search/jql` with `project = DBRE`, paged by `nextPageToken` | same JQL `AND updated >= "<cursor>"` (minus a 5-minute overlap) | Atlassian Document Format (JSON) → markdown | webhook `jira:issue_deleted`, plus nightly reconciliation of all IDs |
-| ServiceNow (Table API) | `GET /api/now/table/{incident,problem,change_request,kb_knowledge}` with `sysparm_query`, paged by `sysparm_offset` | `sys_updated_on>=<cursor>` (minus the overlap) | HTML fields → markdown | `sys_audit_delete` (only for audited tables, and may be restricted to external callers), plus nightly reconciliation |
 | Confluence Cloud (REST v2) | `GET /wiki/api/v2/spaces/{id}/pages?body-format=storage` | CQL `lastmodified > "<cursor>"` (v1 search) or the page `version.createdAt` | storage XHTML → markdown | webhook `page_removed` / `page_trashed`, plus reconciliation |
-| Google Drive (Drive v3): Docs, Sheets, `.docx`, `.xlsx` | `files.list` in the tenant folder; Docs exported as markdown, Sheets read with the Sheets API, uploaded files downloaded (`files.get?alt=media`) | Drive **Changes API**: `changes.getStartPageToken`, then `changes.list(pageToken)` | per type, section 3.5 | change entry with `removed: true` or `trashed: true` |
+| Google Docs (Drive v3) | `files.list` in the tenant folder, `files.export` as markdown | Drive **Changes API**: `changes.getStartPageToken`, then `changes.list(pageToken)` | export already text | change entry with `removed: true` or `trashed: true` |
 
 Cursors live in `sync_state(tenant_id, source, cursor, last_run_at, last_status)`. The overlap window plus `content_hash` makes re-processing harmless (idempotent upserts).
 
@@ -390,79 +427,25 @@ Three different situations, handled differently:
 
 | State | How it is detected | What happens |
 |---|---|---|
-| **Obsolete** (still exists at the source, but must not be used) | standard label **`kb-obsolete`** on Jira issues and Confluence pages (queryable: JQL/CQL `labels = kb-obsolete`); Drive files (Docs, Sheets, Word, Excel): file name prefix **`[OBSOLETE]`** or moved to the tenant's `Archive` folder (Drive labels need Google Workspace, so the prefix is the portable rule); spreadsheet rows: `obsolete` in a `status` column | **soft delete**: chunks get `lifecycle = obsolete` and are filtered out of retrieval; kept for audit; purged after `OBSOLETE_RETENTION_DAYS` (default 90) |
+| **Obsolete** (still exists at the source, but must not be used) | standard label **`kb-obsolete`** on Jira issues and Confluence pages (queryable: JQL/CQL `labels = kb-obsolete`); Google Docs: title prefix **`[OBSOLETE]`** or moved to the tenant's `Archive` folder (Drive labels need Google Workspace, so the prefix is the portable rule) | **soft delete**: chunks get `lifecycle = obsolete` and are filtered out of retrieval; kept for audit; purged after `OBSOLETE_RETENTION_DAYS` (default 90) |
 | **Deleted** (gone at the source) | webhook / Drive change, or missing in the nightly ID reconciliation | tombstone, chunks removed from the vector store at once |
 | **Stale** (active but old) | `last_updated` older than `STALE_AFTER_DAYS` (730), as today | still retrieved, shown with the existing staleness warning |
 
 Why a label and not a name marker for Jira and Confluence: labels are first-class, searchable in one query, and don't change the title people search for. The marker convention is documented for the customer's admins in `docs/source-conventions.md` (to write).
 
-### 3.5 Office files and spreadsheets (Word, Excel, Google Sheets)
+### 3.5 Collections: where each kind of record is stored
 
-Many teams keep runbooks, inventories and on-call notes in Word documents and spreadsheets, where the **file name and a title row** say what is inside (for example `Aurora-failover-checklist.docx`, `DB inventory 2026.xlsx` with a "Production PostgreSQL clusters" title). They come in through the same connector contract, as file types of a Drive source rather than new sources.
-
-**Where the files live**
-
-| Location | Connector | Incremental | Notes |
-|---|---|---|---|
-| Google Drive (each tenant's folder): Google Docs, **Google Sheets**, uploaded `.docx` / `.xlsx` | `sources/gdrive.py` (replaces `gdoc` with one Drive connector) | Drive Changes API, as for Docs | one connector for every file type in the folder |
-| Confluence page attachments (`.docx`, `.xlsx`) | `sources/confluence.py` | attachment `version` / `createdAt` | attachment belongs to its page: same tenant, same lifecycle |
-| OneDrive / SharePoint (later, if a target customer uses Microsoft 365) | `sources/msgraph.py` | Microsoft Graph **delta query** (`/drive/root/delta`) | same contract; needs a Microsoft 365 tenant to test |
-
-**Parsing (in `normalise_documents`, one converter per type)**
-
-| Type | Converter | What is kept |
-|---|---|---|
-| `.docx` | `from_docx()`: `python-docx` (or Microsoft's `markitdown`, to compare) | headings → markdown headings (so heading-aware chunking still works), paragraphs, lists, tables → markdown tables; core properties (title, author, modified) → metadata |
-| Google Docs | Drive export as markdown, as before | same as `.docx` |
-| `.xlsx` | `from_xlsx()`: `openpyxl` with `data_only=True` (cached formula values, not formulas) | per sheet: sheet name, header row, rows as records; hidden sheets skipped unless `include_hidden_sheets` |
-| Google Sheets | `from_gsheet()`: Sheets API `spreadsheets.get` + `values.batchGet` (CSV export only returns the first sheet) | same shape as `.xlsx` |
-
-Rules: never execute macros (`.docm`, `.xlsm` are parsed as data only), cap file size and rows (`max_file_mb`, `max_rows_per_sheet`), and treat every cell and paragraph as untrusted text (a document can contain instructions aimed at the LLM; the prompts mark retrieved text as data).
-
-**Spreadsheets are chunked differently from documents.** Splitting a sheet every 128 tokens mixes rows and loses which value belongs to which column. Three table strategies, chosen per file by config (`ChunkConfig.table_strategy`), all keeping the file name, title and sheet name on every chunk:
-
-| Strategy | Chunk = | Good for |
-|---|---|---|
-| `row` (default) | one row written as `Column: value` pairs, with the header repeated: `DB inventory 2026 / Production PostgreSQL clusters / row 14: Cluster: orders-pg; Engine: PostgreSQL 16; Owner: team-payments; Replica lag alert: 30 s` | registers and inventories (one fact per row) |
-| `table` | a block of up to `max_rows_per_chunk` rows as a markdown table, header included | small tables read as a whole (checklists, contact lists) |
-| `sheet_summary` | one chunk per sheet: file name, title, sheet name, headers, row count, first rows | "which file has the failover contacts?"; always added next to `row` or `table` |
-
-Row identity: `doc_id#sheet!<key>` where `<key>` is the value of a configured `key_column` (e.g. cluster name) or, without one, a hash of the row. On a Drive change the whole file is re-parsed, row hashes are compared, and only changed rows are re-embedded; removed rows are deleted. Row-level obsolete: if a sheet has a `status` column, rows with `obsolete` are retired like documents.
-
-**Questions retrieval can't answer well.** "How many clusters are still on PostgreSQL 14?" needs counting over rows, not similar text. Designed but off: load each sheet into a per-tenant DuckDB table at ingestion and route counting/aggregate questions to a read-only text-to-SQL step (`answer_from_table()`, row cap and timeout), behind a flag (`cfg.tables.sql_answers.enabled`, off until there is an eval for it). This is the B19 text-to-SQL item from the scenario drills.
-
-**The file name and title matter more here.** Many of these files have little prose, so the embedded text of every chunk starts with `file name / title / sheet name`, and both are stored as metadata filters (e.g. search only files whose title mentions "inventory").
-
-### 3.6 Collections: where each kind of record is stored
-
-Records are grouped by **the shape of the content**, not by the tool they came from. The usual advice is one collection with a type field until the schema, the chunking or the search behaviour differ; tickets, documents and spreadsheet rows differ on all three, so each gets its own collection, tuned and searched on its own (section 2b), with one shared registry for lifecycle and links.
+Records are grouped by **the shape of the content**, not by the tool they came from. The usual advice is one collection with a type field until the schema, the chunking or the search behaviour differ; tickets and documents differ on all three, so each gets its own collection, tuned and searched on its own (section 2b), with one shared registry for lifecycle and links.
 
 | Collection | Holds | Unit (chunk) | Answer section |
 |---|---|---|---|
 | `kb_sources` (no vectors) | one row per ticket, document or file: lifecycle, content hash, updated_at, owner, **locator** (`url`, `path`, `file_name`), category | – | used by all |
-| `kb_tickets` | Jira issues; ServiceNow incidents, problems, changes | one ticket, field-aware text | Relevant tickets |
-| `kb_documents` | Confluence pages, Google Docs, Word files, ServiceNow knowledge articles, playbooks and standards | heading-aware chunks (128 tokens default) | Relevant how-to documents / Relevant supporting documents (by `category`) |
-| `kb_spreadsheets` | Excel and Google Sheets | one row (`Column: value`) or one sheet summary | Relevant spreadsheets |
-| `kb_conversations` (later) | Slack / Teams threads | one thread or message window | (later) |
+| `kb_tickets` | Jira issues | one ticket, field-aware text | Relevant tickets |
+| `kb_documents` | Confluence pages, Google Docs, playbooks and standards | heading-aware chunks (128 tokens default) | Relevant how-to documents / Relevant supporting documents (by `category`) |
 
-**Common typed columns on every chunk table** (real columns, not JSON, so filters can use indexes): `tenant_id`, `doc_id` (→ `kb_sources`), `chunk_id`, `source_system` (`jira` | `servicenow` | `confluence` | `gdrive` | `msgraph` | `fileshare`), `content_type`, `category`, `title`, `lifecycle`, `updated_at`, `engine_families`, `content`, `embedding`. Anything type-specific goes in a `metadata` JSONB column.
+**Common typed columns on every chunk table** (real columns, not JSON, so filters can use indexes): `tenant_id`, `doc_id` (→ `kb_sources`), `chunk_id`, `source_system` (`jira` | `confluence` | `gdoc`), `content_type`, `category`, `title`, `lifecycle`, `updated_at`, `engine_families`, `content`, `embedding`. Anything type-specific goes in a `metadata` JSONB column.
 
-**Tickets from Jira and ServiceNow in one schema** (`kb_tickets`):
-
-| Common field | Jira | ServiceNow |
-|---|---|---|
-| `ticket_key` | `DBRE-104` | `INC0012345`, `PRB…`, `CHG…` |
-| `ticket_type` | issue type (bug, incident, task) | table: `incident`, `problem`, `change_request` |
-| `title` | summary | `short_description` |
-| `description` | description (ADF → markdown) | `description` |
-| `root_cause` | custom field | problem `cause_notes`, incident close notes |
-| `resolution` | resolution + resolving comment | `close_notes`, `close_code` |
-| `status`, `priority` | status, priority | `state`, `priority` |
-| `engine_families`, `ci` | engine field, components | `cmdb_ci` (often the database server itself) |
-| `assignment_group` | team / component | `assignment_group` |
-| `opened_at`, `resolved_at` | created, resolutiondate | `opened_at`, `resolved_at` |
-
-ServiceNow **knowledge articles** (`kb_knowledge`) are documents and go to `kb_documents`. ServiceNow **work notes** are internal and often sensitive: ingested only with `cfg.sources.servicenow.include_work_notes` (off by default).
+**Ticket fields** (`kb_tickets`): `ticket_key`, `ticket_type`, `title`, `description` (ADF → markdown), `root_cause`, `resolution`, `status`, `priority`, `engine_families`, `components`, `assignee_team`, `opened_at`, `resolved_at`; comments stay in metadata and are shown, not embedded (as in v1). The schema is source-neutral, so another ticket system maps onto the same fields through its own connector.
 
 **Document categories** (`kb_documents.category`), set at ingestion by `classify_document_category()`:
 
@@ -472,14 +455,13 @@ ServiceNow **knowledge articles** (`kb_knowledge`) are documents and go to `kb_d
 | `standard` | architecture standards, playbooks (v1's `dba_architecture_standards`) | Relevant how-to documents (tagged "standard") |
 | `supporting` | architecture and design docs, postmortems, meeting notes, vendor notes | Relevant supporting documents |
 
-Rules first, in this order: a source label or space (Confluence label `runbook` / `standard`, space key), the Drive folder (`/Runbooks`, `/Standards`), title keywords ("runbook", "how to", "procedure", "checklist"), else `supporting`. An LLM classifier is designed but off (`cfg.categories.llm_fallback.enabled`), for tenants whose sources follow no convention; its output is stored with the rule that decided it, so a category can always be explained.
+Rules first, in this order: a source label or space (Confluence label `runbook` / `standard`, space key), the Drive folder (`/Runbooks`, `/Standards`), title keywords ("runbook", "how to", "procedure", "checklist"), else `supporting`. The deciding rule is stored with the category, so it can always be explained.
 
-**Locators, so every item can be opened.** `kb_sources` keeps a `url` for everything online and `path` + `file_name` for files on a share. Spreadsheet rows add `sheet` and `row_key`, and their link points at the row where the tool allows it (Google Sheets `…/edit#gid=<sheetId>&range=A14`; Excel on SharePoint/OneDrive: the file `webUrl` plus sheet and row in the citation). A citation then reads `DB inventory 2026.xlsx › Production PostgreSQL › row 14`, with a link.
+**Locators, so every item can be opened.** `kb_sources` keeps the `url` of every ticket and document, and citations link to it.
 
-**Embedded text starts with a header for its type**, a simple form of contextual retrieval that matters most for short rows:
-- ticket: `Ticket INC0012345 (ServiceNow incident, PostgreSQL, P2, resolved): <title> …`
+**Embedded text starts with a header for its type**, a simple form of contextual retrieval:
+- ticket: `Ticket DBRE-104 (Jira incident, PostgreSQL, P2, resolved): <title> …`
 - document: `<title> › <section heading> (how-to, Confluence space DBRE): …`
-- spreadsheet row: `<file name> / <title> / <sheet>, row 14: Cluster: orders-pg; Engine: PostgreSQL 16; …`
 
 **Tenant isolation per collection.** pgvector/Aurora: each `kb_*` table is **list-partitioned by `tenant_id`** with its own HNSW and GIN indexes per partition, plus row-level security on top. Each tenant's search runs on its own index, so the tenant filter costs no recall (a filter applied after an HNSW scan can return too few rows; pgvector 0.8's iterative scans reduce that but are off by default). Pinecone: one namespace per tenant and collection (`acme__kb_tickets`). Qdrant: tenant payload index or a collection per tenant.
 
@@ -523,7 +505,7 @@ Every method takes the tenant; there is no call without one. The hit shape stays
 
 | Backend | Tenant isolation | Notes |
 |---|---|---|
-| pgvector (Docker) / Aurora | list partition per tenant (own HNSW + GIN indexes, section 3.6), `tenant_id` column + **row-level security**: `ALTER TABLE ... ENABLE ROW LEVEL SECURITY; CREATE POLICY tenant_isolation USING (tenant_id = current_setting('app.tenant_id'))`; the app sets `SET app.tenant_id` per connection and connects as a role without `BYPASSRLS` | the database refuses other tenants' rows even if the app has a bug; hybrid search (HNSW + GIN `tsvector`) stays hand-written SQL |
+| pgvector (Docker) / Aurora | list partition per tenant (own HNSW + GIN indexes, section 3.5), `tenant_id` column + **row-level security**: `ALTER TABLE ... ENABLE ROW LEVEL SECURITY; CREATE POLICY tenant_isolation USING (tenant_id = current_setting('app.tenant_id'))`; the app sets `SET app.tenant_id` per connection and connects as a role without `BYPASSRLS` | the database refuses other tenants' rows even if the app has a bug; hybrid search (HNSW + GIN `tsvector`) stays hand-written SQL |
 | Pinecone | one namespace per tenant and collection: `acme__kb_tickets` | no cross-namespace queries; API key per project if stricter separation is needed |
 | Qdrant (later; third standalone store per the standing requirement) | payload filter on `tenant_id` with the tenant index, or a collection per tenant | runs in Docker; native hybrid (sparse + dense) |
 
@@ -540,8 +522,7 @@ hits = query_vector_db(tenant, query, collection=..., engine=..., cfg: SearchCon
 query_ticket_history(tenant, query, *, engine, cfg)        # kb_tickets
 query_how_to_documents(tenant, query, *, engine, cfg)      # kb_documents, category in (how_to, standard)
 query_supporting_documents(tenant, query, *, engine, cfg)  # kb_documents, category = supporting
-query_spreadsheet_rows(tenant, query, *, engine, cfg)      # kb_spreadsheets
-narrow_candidates(hits, *, cfg: NarrowConfig)              # min_score, relative_cutoff, max_items
+narrow_candidates(hits, *, cfg: NarrowConfig) -> (kept, reserve)   # min_score, relative_cutoff, max_items, reserve_max
 ```
 
 **`SearchConfig`** (one per category)
@@ -553,7 +534,7 @@ narrow_candidates(hits, *, cfg: NarrowConfig)              # min_score, relative
 
 Steps: search leaves → apply filters → expand (neighbours or parent merge) → dedupe overlapping text → trim to `token_budget` → return hits with the strategy recorded in metadata.
 
-**Candidate funnel per category**: fetch `fetch_k` → rerank (if enabled) → `narrow_candidates` (score floor, relative cut-off, cap) → the gate approves some, all or none. There is no fixed top_k per category: the count follows the evidence (many similar tickets, one standard, no spreadsheet), within the cap.
+**Candidate funnel per category**: fetch `fetch_k` → rerank (if enabled) → `narrow_candidates` (score floor, relative cut-off, cap) → the gate approves some, all or none. There is no fixed top_k per category: the count follows the evidence (many similar tickets, one standard, no supporting document), within the cap.
 
 **Default and evidence.** The `ai-benchmarks/sentence-window-size` study found that at an equal token budget, windows of 1–5 sentences, 128-token chunks and 2-level auto-merging are statistically indistinguishable, single sentences are worse, and 3-level auto-merging is clearly worse under ~600 tokens. So the default is **`chunk` at 128 tokens**, with `sentence_window` and 2-level `auto_merge` as options; the choice is re-made with the eval suite on the real (longer) Jira and Confluence documents, which is where auto-merging helped in the benchmark's "whole answer spans several chunks" cases.
 
@@ -565,20 +546,20 @@ Steps: search leaves → apply filters → expand (neighbours or parent merge) �
 ranked = rerank_with_cross_encoder(query, hits, cfg: RerankerConfig)   # rerank/cross_encoder.py
 ```
 
-`RerankerConfig` (one per category): `model` (`BAAI/bge-reranker-v2-m3`), `revision` (pinned), `device`, `enabled`. Narrowing after the reranker is a separate step (`narrow_candidates`), so the reranker only reorders and scores. Defaults: tickets on (v1 evidence), how-to off (v1 playbooks ranked worse with both tested rerankers; `docs/rerankers-explained.md`), supporting and spreadsheets on until the eval on real documents says otherwise. The reranker score is kept on each hit, logged, and used by the narrowing thresholds.
+`RerankerConfig` (one per category): `model` (`BAAI/bge-reranker-v2-m3`), `revision` (pinned), `device`, `enabled`. Narrowing after the reranker is a separate step (`narrow_candidates`), so the reranker only reorders and scores. Defaults: tickets on (v1 evidence), how-to off (v1 playbooks ranked worse with both tested rerankers; `docs/rerankers-explained.md`), supporting on until the eval on real documents says otherwise. The reranker score is kept on each hit, logged, and used by the narrowing thresholds.
 
 ---
 
 ## 8. The gate, the answers and where groundedness applies
 
-The `RelevanceCheck` Pydantic gate stays, extended to the categories: `is_valid_db_issue`, `relevant_ticket_ids`, `relevant_how_to_ids` (at most one `standard`, as v1's `relevant_standard_id`), `relevant_spreadsheet_row_ids`, `relevant_supporting_ids`, and a short `reason`. Each list may be empty. The gate sees the narrowed candidates grouped by category, so its prompt stays short. In LangChain terms it becomes `model.with_structured_output(RelevanceCheck)`; the `triage_golden.json` evals keep their metrics and gain per-category expectations.
+The `RelevanceCheck` Pydantic gate stays, extended to the categories: `is_valid_db_issue`, `relevant_ticket_ids`, `relevant_how_to_ids` (at most one `standard`, as v1's `relevant_standard_id`), `relevant_supporting_ids`, and a short `reason`. Each list may be empty. The gate sees the narrowed candidates grouped by category, so its prompt stays short. In LangChain terms it becomes `model.with_structured_output(RelevanceCheck)`; the `triage_golden.json` evals keep their metrics and gain per-category expectations.
 
 **Where can groundedness be checked?** In v1, Section 1 is printed verbatim (nothing generated, so nothing to ground) and Section 2 receives the symptom only (by design, so it has no context to be grounded in). The new flow adds one generated, grounded step:
 
 | Output | Generated from | Groundedness check |
 |---|---|---|
 | Summary of internal findings (new, shown first) | the gate-approved records of all categories, with citations | **yes, on every answer**, local model |
-| Relevant tickets / how-to / spreadsheets / supporting (verbatim) | gate-approved records | not needed (no generation) |
+| Relevant tickets / how-to / supporting (verbatim) | gate-approved records | not needed (no generation) |
 | General outside knowledge (symptom only) | general knowledge | not applicable; answer relevance only |
 | General outside knowledge with web search | cited web pages | yes, against the fetched pages (sampled) |
 | `/compare <ID>` follow-up | one internal record | yes, on every answer |
@@ -623,7 +604,7 @@ def check_groundedness(answer: str, contexts: list[Hit], *, cfg: JudgeConfig) ->
 The graph wraps the functions from sections 2b–2d, one node per function call, so `run_query()` and the graph show the same steps; the plain `run_query()` stays as the readable version and the CLI default until the graph adds something it can't (persistence across sessions, Studio, deployment).
 
 ```
-START → detect_engine → [query_ticket_history ∥ query_how_to_documents ∥ query_supporting_documents ∥ query_spreadsheet_rows]
+START → detect_engine → [query_ticket_history ∥ query_how_to_documents ∥ query_supporting_documents]
       → rerank + narrow (per category) → gate
 gate ── off-topic ──→ reject → END
 gate → summarize_approved_records → check_groundedness → compose (sections per category, verbatim)
@@ -672,6 +653,16 @@ Data residency: LangSmith cloud stores traces. Traces carry redacted text only, 
 
 ---
 
+## 12a. Web interface (lightweight)
+
+A small browser front end on the same flow as the CLI, so a reviewer can try it without a terminal.
+
+- **Backend: FastAPI** with `POST /query`, `POST /followup`, `POST /more`, `GET /ingest/status`. Each endpoint calls the same functions as `run_query()` (section 2b); the CLI and the web page are two thin clients of one flow.
+- **Front end: one server-rendered page with HTMX** (Jinja templates, no JavaScript build step): a symptom box, the answer sections from 2b with "Show more" buttons per section, the groundedness badge on the summary, and a link to the LangSmith trace of the request.
+- **Tenant switcher** (Acme / Globex) in the header: the same question asked as each tenant returns only that tenant's records, so visitors can see the isolation work. Each tenant is a separate demo login; the tenant comes from the session, never from a form field.
+- Read-only: no write action exists in the UI, as in the rest of the design.
+- Shown in the README as a short GIF; a hosted demo is optional (cost).
+
 ## 13. Configuration
 
 One `config.py` with Pydantic settings models (`ChunkConfig`, `EmbeddingConfig`, `RetrievalConfig`, `RerankerConfig`, `JudgeConfig`, `GateConfig`, `TenantConfig`), loaded from `config/default.yaml` and overridable by environment variables. Every run records its full config (and the seed or sync fingerprint) in the eval results and in the trace metadata, so any score can be traced back to the exact settings, as `compare_baseline.py` does today.
@@ -693,16 +684,14 @@ One `config.py` with Pydantic settings models (`ChunkConfig`, `EmbeddingConfig`,
 | Tenant A searching B's canary phrase gets zero B records, on every backend; same through the MCP server and the graph | integration, per backend |
 | RLS: a connection without `app.tenant_id` sees nothing | integration (pgvector) |
 | `sync_incremental` twice with no source change does nothing (idempotent); a changed hash re-embeds only that document | unit, faked connector |
-| A Jira issue and a ServiceNow incident map to the same `kb_tickets` fields; work notes excluded unless enabled | unit, fixtures |
 | `classify_document_category` puts labelled runbooks, standards and notes in the right category and records the deciding rule | unit |
 | `narrow_candidates`: one strong hit returns one item, several close hits return several, nothing above the floor returns none; an empty category shows its "none found" line | unit |
+| Paging: `/more tickets` shows the next page in rank order, reserve items go through the gate when `gate_on_more` is on, the hint disappears when a section is exhausted; `/show tickets 8` overrides the YAML and CLI values for the session | unit, fake gate |
 | `kb-obsolete` label → excluded from retrieval; removed label → back; deletion → gone | unit + integration |
 | Chunker: neighbour and parent IDs consistent; `auto_merge` never exceeds `token_budget` | unit |
 | Gate evals on `triage_golden.json` keep their thresholds | eval (`RUN_EVALS=1`) |
 | Triad evaluators: accuracy on the labelled rows per judge config | eval |
 | Groundedness checker catches an injected invented ticket ID or command | unit, fixed rows |
-| `.docx` headings survive as markdown headings; `.xlsx` rows become `Column: value` chunks with file, title and sheet name; hidden sheets skipped; a macro file is parsed, never run | unit, fixture files |
-| Editing one spreadsheet row re-embeds only that row; deleting a row removes its chunk | unit, faked Drive |
 
 The fast unit tests stay network-free (fakes for connectors, stores and models), as in v1.
 
@@ -714,7 +703,7 @@ The fast unit tests stay network-free (fakes for connectors, stores and models),
 dbre_agent/
   config.py
   tenancy/      tenants.py, crypto.py (KMS envelope), secrets.py
-  sources/      base.py, jira.py, servicenow.py, confluence.py, gdrive.py, msgraph.py (later), convert.py (ADF, XHTML, HTML, docx, xlsx, Sheets)
+  sources/      base.py, jira.py, confluence.py, gdocs.py, convert.py (ADF/XHTML → markdown)
   ingest/       pipeline.py, sync_state.py, lifecycle.py (obsolete, delete, purge), categories.py (classify_document_category)
   chunking/     strategies.py
   embedding/    embedder.py (cache kept)
@@ -725,6 +714,7 @@ dbre_agent/
   evaluation/   context_relevance.py, groundedness.py, answer_relevance.py, registry.py, triad.py
   graph/        state.py, nodes.py, build.py
   mcp/          server.py, clients.py
+  web/          api.py (FastAPI), templates/ (Jinja + HTMX)
   observability/ usage.py, tracing.py
 tools/          populate_sources.py
 ```
@@ -739,14 +729,14 @@ The v1 modules (`helper/*`, `vectordb_rag_troubleshooting.py`, `seed.py`) are **
 
 1. Layout + config objects + `run_query()` written as the full call list with stub functions (returns fixed data), so the flow runs end to end on day one; then replace stubs one at a time, rewriting from v1, each with a unit test.
 2. Tenancy: `tenant_id` everywhere, RLS, Pinecone namespaces, the isolation tests (with seed data, before any real source).
-3. Collections (`kb_sources`, `kb_tickets`, `kb_documents`, `kb_spreadsheets`, partitioned by tenant); two free Atlassian sites; `populate_sources.py`; Jira connector (`seed_full`, `sync_incremental`, `retire_obsolete`); then the ServiceNow connector into the same `kb_tickets` schema.
-4. Confluence connector (with attachments); then the Google Drive connector (Docs, Sheets, `.docx`, `.xlsx`) with the table chunking strategies.
+3. Collections (`kb_sources`, `kb_tickets`, `kb_documents`, partitioned by tenant); two free Atlassian sites; `populate_sources.py`; Jira connector (`seed_full`, `sync_incremental`, `retire_obsolete`).
+4. Confluence connector; then Google Docs.
 5. Chunker with sentence and parent indexes; `query_vector_db()` strategies; strategy eval on real documents.
 6. LangGraph flow with checkpointer; LangSmith tracing with tenant metadata.
 7. Grounded summary + local groundedness checker; triad evaluators ported from `ai-benchmarks`.
 8. LangSmith datasets, experiments, online evaluator, alerts; cost report.
 9. MCP: Atlassian client tools; our MCP server with tenant-scoped auth.
-10. Qdrant backend; KMS envelope encryption; deployment (E-018).
+10. Web interface (section 12a); Qdrant backend; KMS envelope encryption; deployment (E-018).
 
 Steps 1–2 fit around the Academy courses; steps 3 onward follow the LCAE exam, as E-023 is planned in the tracker.
 
@@ -761,8 +751,6 @@ Steps 1–2 fit around the Academy courses; steps 3 onward follow the LCAE exam,
 5. Incremental indexing: own `sync_state`, LangChain `index()`, or both compared.
 6. Webhooks need a public endpoint; until deployment, rely on polling plus nightly reconciliation.
 7. Follow-up tool choice: explicit commands (`/ticket`, `/confluence`, `/db`, default in this design) or LLM tool-calling (the `ALTERNATIVE (off)` block in 2d), or commands first and tool-calling as an option.
-8. Spreadsheet questions that need counting: enable the DuckDB text-to-SQL step (section 3.5) or leave them to retrieval for now.
-9. Microsoft 365 (OneDrive / SharePoint via Graph): build the connector now, or only when a target customer needs it.
-10. Narrowing thresholds per category (`min_score`, `relative_cutoff`, `max_items`): calibrate on the eval set; start values in section 2b are guesses.
-11. Document categories: are rules (labels, spaces, folders, title words) enough for real tenants, or turn on the LLM classifier fallback?
-12. ServiceNow work notes: keep excluded by default, or ingest for tenants that allow it?
+8. Narrowing thresholds per category (`min_score`, `relative_cutoff`, `max_items`): calibrate on the eval set; start values in section 2b are guesses.
+9. Document categories: are the rules (labels, spaces, folders, title words) enough for the two tenants' real pages?
+10. "Show more": hint line + `/more` (default), or the interactive y/N prompt (`display.ask_before_more`)? And should newly shown items update the summary automatically?
