@@ -667,6 +667,52 @@ A small browser front end on the same flow as the CLI, so a reviewer can try it 
 
 One `config.py` with Pydantic settings models (`ChunkConfig`, `EmbeddingConfig`, `RetrievalConfig`, `RerankerConfig`, `JudgeConfig`, `GateConfig`, `TenantConfig`), loaded from `config/default.yaml` and overridable by environment variables. Every run records its full config (and the seed or sync fingerprint) in the eval results and in the trace metadata, so any score can be traced back to the exact settings, as `compare_baseline.py` does today.
 
+### 13.1 Model tiers
+
+Models are chosen by **tier**, and each step points at a tier rather than naming a model. Tiers are defined once in `config/default.yaml`; `llm/models.py` has one function, `build_chat_model(cfg)`, that turns a tier's settings into a model object; `run_query()` builds the models it needs and passes each step its model, so the entry point shows which tier every step uses. Nothing builds a model when a module is imported.
+
+| Tier | Model category (LangChain Academy terms) | Used for | Hosted default | Local profile |
+|---|---|---|---|---|
+| `local` (no API cost) | open-weight, task-specific (not chat models) | embeddings (local profile), cross-encoder reranker, groundedness check, PII redaction | bge reranker, HHEM / MiniCheck | same |
+| `fast` (cheapest, lowest latency) | proprietary & conversational, small | relevance gate, routing, query rewriting, general guidance, follow-up chat, sampled judges | Claude Haiku 5.5 or Gemini Flash-Lite | small open-weight LLM (vLLM / Ollama) |
+| `standard` | proprietary & conversational, mid-size | grounded summary of approved records, summary of live Jira / Confluence content | Claude Sonnet 5.5 | mid-size open-weight LLM |
+| `strong` (rare) | advanced reasoning | planning a complex investigation (deep-agent orchestrator), calibrating judges in offline evals | Claude Opus 5.5 | largest open-weight reasoning model the hardware allows |
+
+**How this maps to the course's three model categories.** LangChain Academy groups models as:
+
+| Category | Strengths | Course examples (dated; current equivalents in the tier table) |
+|---|---|---|
+| Proprietary & conversational | fluent conversation, instruction following, general tasks | Claude Haiku / Sonnet, GPT-4.1, Gemini Flash |
+| Advanced reasoning | multi-step problem solving, math, code, logic-heavy tasks | Claude Opus, o3, Gemini Pro |
+| Open-source & open-weight | local or private deployment, lower cost, full control | Llama, Mistral, Qwen |
+
+These are really **two separate choices**, which is why the tiers keep them apart: **how capable** the model needs to be (conversational → reasoning) and **where it runs** (a vendor API, or open weights you host). Open-weight models also come in conversational and reasoning sizes, so the "never leaves" profile keeps the same tiers and swaps the hosted models for open-weight ones of matching capability. Reasoning models think longer before answering: better on multi-step planning, slower and dearer per call, and unnecessary for the short, structured gate and summary steps.
+
+```yaml
+model_tiers:
+  fast:     {provider: anthropic, model: claude-haiku-5-5,  timeout_s: 60,  max_retries: 2}
+  standard: {provider: anthropic, model: claude-sonnet-5-5, timeout_s: 90,  max_retries: 2}
+  strong:   {provider: anthropic, model: claude-opus-5-5,   timeout_s: 180, max_retries: 2}
+steps:
+  gate:                   {tier: fast}
+  guidance:               {tier: fast}
+  followup:               {tier: fast}
+  grounded_summary:       {tier: standard}
+  live_summary:           {tier: standard}
+  investigation_planner:  {tier: strong}
+  judge_answer_relevance: {tier: fast}
+```
+
+```python
+gate_model    = build_chat_model(cfg.model_tiers[cfg.steps.gate.tier])
+summary_model = build_chat_model(cfg.model_tiers[cfg.steps.grounded_summary.tier])
+```
+
+- A new model version is a one-line change to its tier; every step on that tier moves together.
+- The local profile maps the same tier names to local models; no step changes.
+- A step moves up or down a tier only when its eval says so (e.g. if the gate passes the golden evals on `fast`, it stays there). A step may name a model directly when an eval justifies it.
+- No silent fallback to another model in eval runs; every result and trace records the step, its tier, the exact model and its version. Cost per tier and per step appears in the usage log (section 14).
+
 ---
 
 ## 14. Cost and monitoring
