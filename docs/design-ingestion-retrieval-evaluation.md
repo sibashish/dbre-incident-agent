@@ -497,6 +497,24 @@ Why the difference: a ticket is short and its meaning spans all its fields (symp
 
 Every chunk is embedded with a **header** (title › section, source, engine; section 3.5), and optionally with an **LLM-written context line** (section 4.2).
 
+**Retrieval eval matrix (before any setting is fixed).** Run on real runbooks with real symptom questions (the duplicate-ticket eval and the paraphrase set), scoring recall@k, MRR, nDCG@10, correctness, the "can't tell" rate and tokens sent, with paired bootstrap intervals:
+
+| Dimension | Values to compare |
+|---|---|
+| Embedded unit | one sentence · ~128-token leaf of whole sentences · 2–3 sentence groups |
+| Context strategy | plain chunk · sentence window · auto-merge · combined ("merge where hits cluster, else window") |
+| Window size | 0, 1, 2, 3, 5 sentences each side |
+| Auto-merge | merge ratio 0.5 / 0.6; 2 levels (128 → 512) · sections as parents |
+| Top-k / fetch_k | 3, 5, 10 / 9, 20 |
+| Context per unit | none · title › section header · LLM-written context line (section 4.2) |
+| Splitter | default · fixed for numbers, abbreviations, code and log lines |
+| Search mode | dense · hybrid (dense + keyword) |
+| Reranker | none · cross-encoder · cross-encoder then LLM on the top 3–5 |
+| Excerpt order in the prompt | by score · by document position within a document |
+| Token budget | 600, 1,200, no limit |
+
+**Open decision: embed sentences or leaves?** One index with **sentences** as the embedded unit and sections as parents serves windows, auto-merging and the combined mode from one set of embeddings (sharper matching, more vectors); **~128-token leaves** give fewer vectors and fuzzier matching. Decided by the matrix above, not in advance.
+
 ### 4.2 LLM-written chunk context (contextual retrieval)
 
 A short header helps, but it can't say what a passage *means*: "a small portrait behind glass at the Louvre" never names the Mona Lisa, and "lock queue behind ALTER TABLE" never says "nightly stall". Contextual retrieval asks an LLM, once per chunk at ingestion, to write 50–100 tokens that place the chunk in its document and name what it refers to; that text is prepended before embedding and before keyword indexing. Anthropic reports 49% fewer failed top-20 retrievals with contextual embeddings plus contextual BM25, and 67% with reranking added.
@@ -832,3 +850,4 @@ Steps 1–2 fit around the Academy courses; steps 3 onward follow the LCAE exam,
 9. Document categories: are the rules (labels, spaces, folders, title words) enough for the two tenants' real pages?
 10. "Show more": hint line + `/more` (default), or the interactive y/N prompt (`display.ask_before_more`)? And should newly shown items update the summary automatically?
 11. Chunk-context model: which local open-weight model (size vs quality vs ingestion time) and whether its gain justifies the ingestion cost, decided by the paraphrase eval and the golden set.
+12. Embedded unit for long documents: one sentence (single index serving windows, auto-merging and the combined mode) or ~128-token leaves; decided by the retrieval eval matrix in section 4.1.
