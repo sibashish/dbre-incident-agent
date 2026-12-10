@@ -1,6 +1,6 @@
 # Design: real-source ingestion, multi-tenant retrieval and evaluation
 
-Status: **draft for review**, 2026-12-08 (updated 2026-12-10: storage per record type and LLM-written chunk context, sections 4.1–4.2; 2026-12-09: collections and per-category answers, sections 2b and 3.5; user-set page sizes and /more, section 2b.1). Tracker items: E-023 (real Jira and Confluence), E-015 / E-016 / E-022 (LangSmith tracing, datasets, RAG-triad judges), E-017 (LangGraph flow), E-018 (deployment), plus the standing requirements (real incremental ingestion, two-tenant isolation, cost logging, monitoring).
+Status: **draft for review**, 2026-12-08 (updated 2026-12-10: screenshot input, section 12b; storage per record type and LLM-written chunk context, sections 4.1–4.2; 2026-12-09: collections and per-category answers, sections 2b and 3.5; user-set page sizes and /more, section 2b.1). Tracker items: E-023 (real Jira and Confluence), E-015 / E-016 / E-022 (LangSmith tracing, datasets, RAG-triad judges), E-017 (LangGraph flow), E-018 (deployment), plus the standing requirements (real incremental ingestion, two-tenant isolation, cost logging, monitoring).
 
 This repo should show, end to end, how a production RAG agent is built: real sources, incremental sync, tenant isolation, a measured retrieval pipeline, an LLM gate, evaluation that runs offline and in production, and the LangChain stack where it helps. Every component is a plain Python function with a config object, so models and parameters can be swapped without touching the flow, and each choice is backed by an eval rather than a guess.
 
@@ -711,6 +711,40 @@ A small browser front end on the same flow as the CLI, so a reviewer can try it 
 - Read-only: no write action exists in the UI, as in the rest of the design.
 - Shown in the README as a short GIF; a hosted demo is optional (cost).
 
+## 12b. Multimodal input: screenshots of errors and dashboards
+
+Engineers paste screenshots into incident channels: an error dialog, a terminal with `psql` output, a Grafana or CloudWatch panel. The assistant accepts an image as the question, turns it into a symptom, and runs the normal flow; retrieval, the gate and the cited answer don't change.
+
+```
+screenshot ──► extract_symptom_from_image()  (vision model)
+                 → error text, error code, engine + version, visible metrics and times
+             ──► redact()  (hosts, IPs, emails, keys: screenshots carry them)
+             ──► symptom text ──► run_query(): search → rerank → gate → cited answer
+```
+
+```python
+# in run_query(), before retrieval
+if request.image is not None and cfg.multimodal.screenshot.enabled:   # on: a common way incidents are reported
+    extracted = extract_symptom_from_image(request.image, cfg=cfg.multimodal.screenshot)   # Pydantic: error_text, error_code, engine, metrics, times
+    symptom = redact(compose_symptom(extracted, request.text), cfg=cfg.redaction)
+```
+
+- **Model**: a vision-capable model from the `fast` tier (Claude Haiku or Gemini Flash accept images), asked for **structured output** (`ScreenshotSymptom`: `error_text`, `error_code`, `engine`, `version`, `metrics`, `time_window`), so the extraction is checkable and the rest of the flow gets plain text.
+- **Dashboards**: the extraction prompt asks for what changed and when ("p99 latency up at 02:00, CPU flat, replica lag rising"), which matches how past tickets describe incidents.
+- **Shown to the engineer**: the extracted symptom is displayed above the answer ("I read: …"), so a misread is visible and can be corrected with a follow-up.
+- **Redaction** runs on the extracted text before anything is logged, traced or searched.
+- **Eval**: 15–20 screenshots (error dialogs, terminal output, dashboard panels; synthetic, no customer data) with the expected ticket or runbook; scored on extraction accuracy (error code, engine) and on whether the right ticket is approved, next to the text-only golden set.
+- **Web UI**: an image upload / paste box next to the symptom field (section 12a).
+
+```yaml
+multimodal:
+  screenshot:
+    enabled: true
+    model_tier: fast             # vision-capable model in the fast tier
+    max_image_mb: 5
+    show_extracted_symptom: true
+```
+
 ## 13. Configuration
 
 One `config.py` with Pydantic settings models (`ChunkConfig`, `EmbeddingConfig`, `RetrievalConfig`, `RerankerConfig`, `JudgeConfig`, `GateConfig`, `TenantConfig`), loaded from `config/default.yaml` and overridable by environment variables. Every run records its full config (and the seed or sync fingerprint) in the eval results and in the trace metadata, so any score can be traced back to the exact settings, as `compare_baseline.py` does today.
@@ -854,6 +888,7 @@ summary_model = build_chat_model(cfg.model_tiers[cfg.steps.grounded_summary.tier
 | Gate evals on `triage_golden.json` keep their thresholds | eval (`RUN_EVALS=1`) |
 | Triad evaluators: accuracy on the labelled rows per judge config | eval |
 | Groundedness checker catches an injected invented ticket ID or command | unit, fixed rows |
+| Screenshot extraction: error code and engine read correctly on the screenshot eval set; host names and IPs in the image are redacted before search and tracing | eval + unit |
 
 The fast unit tests stay network-free (fakes for connectors, stores and models), as in v1.
 
@@ -878,6 +913,7 @@ dbre_agent/
   graph/        state.py, nodes.py, build.py
   mcp/          server.py, clients.py
   web/          api.py (FastAPI), templates/ (Jinja + HTMX)
+  input/        screenshot.py (extract_symptom_from_image)
   observability/ usage.py, tracing.py
 tools/          populate_sources.py
 ```
@@ -899,7 +935,7 @@ The v1 modules (`helper/*`, `vectordb_rag_troubleshooting.py`, `seed.py`) are **
 7. Grounded summary + local groundedness checker; triad evaluators ported from `ai-benchmarks`.
 8. LangSmith datasets, experiments, online evaluator, alerts; cost report.
 9. MCP: Atlassian client tools; our MCP server with tenant-scoped auth.
-10. Web interface (section 12a); Qdrant backend; KMS envelope encryption; deployment (E-018).
+10. Web interface (section 12a) with screenshot input (section 12b); Qdrant backend; KMS envelope encryption; deployment (E-018).
 
 Steps 1–2 fit around the Academy courses; steps 3 onward follow the LCAE exam, as E-023 is planned in the tracker.
 
