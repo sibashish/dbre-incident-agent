@@ -70,7 +70,7 @@ The code is **written fresh, not ported**. v1 is the reference for behaviour and
 The rules come from the shared standards in `Preparation/02-git-and-python-dsa/python-coding-standards.md` (naming prefixes, config, flags, tests). The ones that shape this design:
 
 1. **One function per step, named verb + noun for what it does** (`rerank_with_cross_encoder`, `check_groundedness`), not a generic function with a mode argument.
-2. **Every tunable is a parameter; values live in one place**, `config/default.yaml` loaded into Pydantic config objects. The entry points pass those objects or fields by name (`cfg=cfg.rerank`), so the YAML is the only place a value changes and every eval result records the config that produced it.
+2. **Every tunable is a parameter; values live in one place**, `config/default.yaml`, loaded once as the first line of `main` (file → environment → command line), validated into Pydantic config objects and passed explicitly (`cfg=cfg.rerank`); optional techniques are `enabled: y/n` blocks, and storage settings are checked against the index (section 13.0).
 3. **Optional steps are config flags, not commented-out code.** The step stays visible in the entry point as an `if`, with a one-line reason for its default, and tests can run it with the flag on. Commented code is used only for a genuine alternative design, marked `# ALTERNATIVE (off):`.
 4. **Steps return data.** Only `display_*` prints; only `ask_*` reads input.
 5. **`tenant` is the first parameter** of every function that touches tenant data.
@@ -714,6 +714,74 @@ A small browser front end on the same flow as the CLI, so a reviewer can try it 
 ## 13. Configuration
 
 One `config.py` with Pydantic settings models (`ChunkConfig`, `EmbeddingConfig`, `RetrievalConfig`, `RerankerConfig`, `JudgeConfig`, `GateConfig`, `TenantConfig`), loaded from `config/default.yaml` and overridable by environment variables. Every run records its full config (and the seed or sync fingerprint) in the eval results and in the trace metadata, so any score can be traced back to the exact settings, as `compare_baseline.py` does today.
+
+### 13.0 How configuration is defined, loaded and checked
+
+**Industry practice followed here**: configuration lives in a file outside the code, is layered (file defaults → environment → command line), validated into typed objects at start-up, and recorded with every result; secrets never go in it.
+
+| Layer | Where | Used for |
+|---|---|---|
+| 1. Defaults | `config/default.yaml` in the repo | every decision, readable in one place (the "decision panel") |
+| 2. Environment | variables such as `APP__SENTENCE_WINDOW__ENABLED=false` | per deployment or per tenant (twelve-factor "config in the environment") |
+| 3. Command line | `--set auto_merge.merge_ratio=0.6` | one experiment, e.g. a row of the retrieval eval matrix (section 4.1) |
+| Validation | Pydantic models in `config.py` | wrong names or types fail at start-up, not halfway through a run |
+| Secrets | `.env` locally, AWS Secrets Manager in the cloud | never in the YAML |
+
+**The decision panel** (`config/default.yaml`, retrieval part): each optional technique is a block with an `enabled` y/n switch first, then its parameters, and each setting says whether changing it needs a **re-index** (storage setting) or not (query setting):
+
+```yaml
+sentence_window:
+  enabled: true            # y/n                     storage: embed one sentence per row (re-index after changing)
+  size: 2                  # sentences each side      query: change freely
+  merge_overlaps: true     #                          query
+auto_merge:
+  enabled: true            # y/n                     storage: sentences carry their section / parent ids
+  parent_unit: section     # section | 512_tokens     storage
+  merge_ratio: 0.5         # > this share hit → send the parent   query
+llm_context:
+  enabled: false           # y/n, off until the eval shows a gain   storage: written once per chunk at ingestion
+  model: ollama:qwen3:8b   # local open-weight by default; anthropic:claude-haiku-5-5 to compare   storage
+  prompt_version: v1       #                          storage
+  max_tokens: 100          #                          storage
+search: {mode: hybrid, top_k: 5, token_budget: 1500}                 # query
+rerank: {enabled: true, model: BAAI/bge-reranker-v2-m3, revision: <pinned>}   # query
+models: {embedding: gemini-embedding-001, dimensions: 768}          # storage
+```
+
+Both `sentence_window.enabled` and `auto_merge.enabled` on = the combined mode (send the section where hits cluster, a window elsewhere; section 4.1, eval matrix).
+
+**Loading: first line of `main`, never at import.** Modules contain only definitions; nothing reads files, environment or builds clients when imported (the unit-test fake-key bug of 2026-12-10 is the reason this rule matters). Each entry point loads, overrides and validates once, checks storage, then passes `cfg` explicitly:
+
+```python
+# app/run_query.py
+import sys                                            # 1. imports only
+from config import load_config, check_storage_matches
+from retrieval import search_sentences, grow_windows, merge_sections
+
+def run_query(cfg, tenant, symptom):                  # 2. functions receive cfg; they never read files
+    hits = search_sentences(tenant, symptom, cfg=cfg.search)
+    if cfg.sentence_window.enabled and cfg.auto_merge.enabled:      # combined
+        passages = merge_sections(hits, cfg=cfg.auto_merge, fallback_window=cfg.sentence_window.size)
+    elif cfg.auto_merge.enabled:
+        passages = merge_sections(hits, cfg=cfg.auto_merge)
+    elif cfg.sentence_window.enabled:
+        passages = grow_windows(hits, size=cfg.sentence_window.size)
+    else:
+        passages = hits
+    ...
+
+def main():
+    cfg = load_config("config/default.yaml", overrides=sys.argv[1:])   # 3. first line of main: file → env → CLI, validated
+    check_storage_matches(cfg)                                         # refuse to run if the index was built differently
+    run_query(cfg, tenant=..., symptom=...)
+
+if __name__ == "__main__":
+    main()
+```
+
+**Storage settings are checked.** `run_ingestion` writes the storage settings it used (and a hash of them) to the store; `check_storage_matches` compares them with the loaded config at the start of `run_query` and stops with "re-index needed" on a mismatch, the same idea as v1's seed fingerprint. Query settings can change between runs without re-indexing.
+
+**Recorded**: every eval result and trace carries the full resolved config (after overrides) and its hash.
 
 ### 13.1 Model tiers
 
