@@ -18,14 +18,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from helper.pinecone_vectordb_helper import drop_pinecone_namespace  # noqa: E402
-from helper.vector_database_helper_gemini import get_pg_connection  # noqa: E402
+from helper.vector_database_helper_gemini import build_pg_connection  # noqa: E402
 from seed_data import PLAYBOOK_RECORDS, RUNBOOK_RECORDS, SEED_FINGERPRINT  # noqa: E402
 from vectordb_rag_troubleshooting import (  # noqa: E402
     RUNBOOKS_TABLE,
     STANDARDS_TABLE,
-    get_store_count,
-    init_store,
-    search_records,
+    query_store_count,
+    create_store,
+    query_vector_db,
     store_record,
     verify_target_available,
 )
@@ -38,13 +38,13 @@ PINECONE_WAIT_SECONDS = 60
 
 def store_status(table: str, vectordb_type: str) -> str:
     """'empty', 'stale' (wrong record count or another seed version) or 'current'."""
-    init_store(table_name=table, vectordb_type=vectordb_type, dimensions=768)
-    count = get_store_count(table, vectordb_type=vectordb_type)
+    create_store(table_name=table, vectordb_type=vectordb_type, dimensions=768)
+    count = query_store_count(table, vectordb_type=vectordb_type)
     if count == 0:
         return "empty"
     if count != len(STORES[table]):
         return "stale"
-    hits = search_records(PROBE_QUERY, "dense", 1, table_name=table, vectordb_type=vectordb_type)
+    hits = query_vector_db(PROBE_QUERY, "dense", 1, table_name=table, vectordb_type=vectordb_type)
     if not hits or hits[0]["metadata"].get("seed_fingerprint") != SEED_FINGERPRINT:
         return "stale"
     return "current"
@@ -54,11 +54,11 @@ def seed_status(vectordb_type: str) -> dict[str, str]:
     return {table: store_status(table, vectordb_type) for table in STORES}
 
 
-def clear_store(table: str, vectordb_type: str) -> None:
+def delete_store_records(table: str, vectordb_type: str) -> None:
     if vectordb_type == "pinecone":
         drop_pinecone_namespace(table)
         return
-    with get_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
+    with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
         with conn.cursor() as cur:
             cur.execute(f"DROP TABLE IF EXISTS {table};")
         conn.commit()
@@ -67,16 +67,16 @@ def clear_store(table: str, vectordb_type: str) -> None:
 def wait_for_pinecone_count(table: str, expected: int) -> None:
     """Pinecone writes are eventually consistent: wait until the namespace reports every record."""
     deadline = time.monotonic() + PINECONE_WAIT_SECONDS
-    while get_store_count(table, vectordb_type="pinecone") != expected:
+    while query_store_count(table, vectordb_type="pinecone") != expected:
         if time.monotonic() > deadline:
             print(f"  Warning: {table} still doesn't report {expected} records; run --check in a minute.")
             return
         time.sleep(2)
 
 
-def seed_store(table: str, vectordb_type: str) -> None:
+def store_seed_records(table: str, vectordb_type: str) -> None:
     records = STORES[table]
-    init_store(table_name=table, vectordb_type=vectordb_type, dimensions=768)
+    create_store(table_name=table, vectordb_type=vectordb_type, dimensions=768)
     for title, content, category, meta in records:
         store_record(
             title,
@@ -112,10 +112,10 @@ def main() -> int:
         if args.check:
             needs_reset = needs_reset or state != "current"
         elif args.reset:
-            clear_store(table, args.db_target)
-            seed_store(table, args.db_target)
+            delete_store_records(table, args.db_target)
+            store_seed_records(table, args.db_target)
         elif state == "empty":
-            seed_store(table, args.db_target)
+            store_seed_records(table, args.db_target)
         elif state == "stale":
             needs_reset = True
 

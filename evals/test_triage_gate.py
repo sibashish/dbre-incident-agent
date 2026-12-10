@@ -19,24 +19,24 @@ from pathlib import Path
 import pytest
 
 from evals.compare_baseline import print_comparison
-from helper.llm import resolve_provider
-from helper.reranker_helper import reranker_enabled, reranker_label
+from helper.llm import select_llm_provider
+from helper.reranker_helper import is_reranker_enabled, to_reranker_label
 from seed import seed_status
 from seed_data import SEED_FINGERPRINT
-from vectordb_rag_troubleshooting import engine_filter_enabled, retrieve_and_gate
+from vectordb_rag_troubleshooting import is_engine_filter_enabled, run_retrieval_and_gate
 
 EVAL_DIR = Path(__file__).parent
 GOLDEN_FILE = EVAL_DIR / "triage_golden.json"
 RESULTS_DIR = EVAL_DIR / "results"
 DB_TARGET = os.getenv("EVAL_DB_TARGET", "docker")
-LLM_PROVIDER = resolve_provider()
+LLM_PROVIDER = select_llm_provider()
 BASE_RUN_NAME = DB_TARGET if LLM_PROVIDER == "gemini" else f"{DB_TARGET}-{LLM_PROVIDER}"
 # The reranker is on by default; runs without it get their own results file, compared with the default baseline
 GATE_IMPL = os.getenv("GATE_IMPL", "hand")   # "langchain" runs the LangChain structured-output gate (comparison only)
-RUN_NAME = BASE_RUN_NAME if reranker_enabled() else f"{BASE_RUN_NAME}-norerank"
+RUN_NAME = BASE_RUN_NAME if is_reranker_enabled() else f"{BASE_RUN_NAME}-norerank"
 if GATE_IMPL != "hand":   # own results file, still compared against the hand-built baseline
     RUN_NAME = f"{RUN_NAME}-{GATE_IMPL}"
-RERANKER = reranker_label()
+RERANKER = to_reranker_label()
 # Pin Gemini to one model so rate-limit fallbacks can't silently change what a run measures.
 # flash-lite is the model that answered the committed Gemini baselines; override with GEMINI_MODEL.
 EVAL_GEMINI_MODEL = os.environ.setdefault("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -120,12 +120,12 @@ def eval_run() -> dict:
     cases = json.loads(GOLDEN_FILE.read_text())
     rows = []
     for case in cases:
-        runbook_hits, standard_hits, gate = retrieve_and_gate(case["query"], vectordb_type=DB_TARGET, llm_provider=LLM_PROVIDER)
+        runbook_hits, standard_hits, gate = run_retrieval_and_gate(case["query"], vectordb_type=DB_TARGET, llm_provider=LLM_PROVIDER)
         retrieved = [h["metadata"].get("jira_ref") for h in runbook_hits]
-        # Mirror run_multi_table_rag: only gate-approved IDs that were actually retrieved are shown.
+        # Mirror run_query: only gate-approved IDs that were actually retrieved are shown.
         shown = [j for j in gate.relevant_jira_ids if j in retrieved]
         retrieved_standards = [h["metadata"].get("standard_id") for h in standard_hits]
-        # Mirror run_multi_table_rag: only a gate-picked standard that was actually retrieved is attached.
+        # Mirror run_query: only a gate-picked standard that was actually retrieved is attached.
         attached_standard = gate.relevant_standard_id if gate.relevant_standard_id in retrieved_standards else None
         rows.append(
             {
@@ -160,7 +160,7 @@ def eval_run() -> dict:
         "llm_model": LLM_MODEL,
         "gate_impl": GATE_IMPL,
         "reranker": RERANKER,
-        "engine_filter": "on" if engine_filter_enabled() else "off",
+        "engine_filter": "on" if is_engine_filter_enabled() else "off",
         "seed_fingerprint": SEED_FINGERPRINT,
         "cases": len(rows),
         "metrics": metrics,
@@ -174,7 +174,7 @@ def eval_run() -> dict:
     results_path.write_text(json.dumps(run, indent=2) + "\n")
 
     reranker_tag = "" if RERANKER == "off" else f" | rerank {RERANKER}"
-    reranker_tag += "" if engine_filter_enabled() else " | engine filter off"
+    reranker_tag += "" if is_engine_filter_enabled() else " | engine filter off"
     print(f"\n=== RelevanceCheck Gate Eval [{DB_TARGET} | {LLM_PROVIDER} | {LLM_MODEL}{reranker_tag}] — {len(rows)} cases ===")
     for name, value in metrics.items():
         limit = THRESHOLDS.get(name)

@@ -13,7 +13,7 @@ from vectordb_rag_troubleshooting import (  # noqa: E402
     RelevanceCheck,
     detect_engine_family,
     filter_by_engine,
-    staleness_warnings,
+    detect_stale_records,
 )
 
 TICKET = {
@@ -44,14 +44,14 @@ class FakeLLM:
 def make_session(**overrides):
     llm = FakeLLM()
     args = dict(symptom="ERROR 1205 lock wait timeout", matched_standard=PLAYBOOK, verified_jiras=[TICKET],
-                engine="mysql", ask=llm)
+                engine="mysql", llm_call=llm)
     args.update(overrides)
     return IncidentSession(**args), llm
 
 
-def test_start_sends_symptom_only_and_keeps_history():
+def test_first_guidance_sends_symptom_only_and_keeps_history():
     session, llm = make_session()
-    assert session.start() == "reply 1"
+    assert session.generate_first_guidance() == "reply 1"
     assert "ERROR 1205" in llm.calls[0]["prompt"]
     assert "DBRE-104" not in llm.calls[0]["prompt"]  # Section 2 never sees internal records
     assert llm.calls[0]["history"] == []
@@ -60,30 +60,30 @@ def test_start_sends_symptom_only_and_keeps_history():
 
 def test_follow_up_question_carries_the_conversation():
     session, llm = make_session()
-    session.start()
-    action, output = session.handle("What if the blocking query is a batch job?")
+    session.generate_first_guidance()
+    action, output = session.route_input("What if the blocking query is a batch job?")
     assert (action, output) == ("continue", "reply 2")
     assert len(llm.calls[1]["history"]) == 2
 
 
 def test_compare_sends_the_record_verbatim():
     session, llm = make_session()
-    session.start()
-    action, output = session.handle("/compare dbre-104")
+    session.generate_first_guidance()
+    action, output = session.route_input("/compare dbre-104")
     assert action == "continue" and output == "reply 2"
     assert "DBRE-104" in llm.calls[1]["prompt"] and TICKET["content"] in llm.calls[1]["prompt"]
 
 
 def test_compare_unknown_id_makes_no_llm_call():
     session, llm = make_session()
-    action, output = session.handle("/compare DBRE-999")
+    action, output = session.route_input("/compare DBRE-999")
     assert "not one of this incident's references" in output and "DBRE-104" in output
     assert llm.calls == []
 
 
 def test_sources_reprints_section_1():
     session, _ = make_session()
-    _, output = session.handle("/sources")
+    _, output = session.route_input("/sources")
     assert "SECTION 1" in output and "DBRE-104" in output and "STD-PERF-02" in output
 
 
@@ -94,7 +94,7 @@ def test_search_replaces_references():
         return [other], [], RelevanceCheck(is_valid_db_issue=True, relevant_standard_id=None, relevant_jira_ids=["DBRE-118"])
 
     session, _ = make_session(search=fake_search)
-    _, output = session.handle("/search Aurora MySQL replica lag")
+    _, output = session.route_input("/search Aurora MySQL replica lag")
     assert "DBRE-118" in output
     assert [r["metadata"]["jira_ref"] for r in session.verified_jiras] == ["DBRE-118"]
     assert session.matched_standard is None
@@ -105,33 +105,33 @@ def test_off_topic_search_keeps_references():
         return [], [], RelevanceCheck(is_valid_db_issue=False, relevant_standard_id=None, relevant_jira_ids=[])
 
     session, _ = make_session(search=fake_search)
-    _, output = session.handle("/search pizza recipe")
+    _, output = session.route_input("/search pizza recipe")
     assert "off-topic" in output
     assert session.verified_jiras == [TICKET]
 
 
 def test_summary_lists_references():
     session, llm = make_session()
-    session.start()
-    session.handle("/summary")
+    session.generate_first_guidance()
+    session.route_input("/summary")
     assert "DBRE-104" in llm.calls[-1]["prompt"] and "STD-PERF-02" in llm.calls[-1]["prompt"]
 
 
 def test_new_exit_and_unknown_commands():
     session, llm = make_session()
-    assert session.handle("/new") == ("new", None)
-    assert session.handle("exit") == ("exit", None)
-    assert session.handle("") == ("continue", None)
-    action, output = session.handle("/frobnicate")
+    assert session.route_input("/new") == ("new", None)
+    assert session.route_input("exit") == ("exit", None)
+    assert session.route_input("") == ("continue", None)
+    action, output = session.route_input("/frobnicate")
     assert action == "continue" and "Unknown command" in output
     assert llm.calls == []
 
 
 def test_history_is_trimmed_but_keeps_the_first_exchange():
     session, llm = make_session()
-    session.start()
+    session.generate_first_guidance()
     for i in range(MAX_HISTORY_MESSAGES):
-        session.handle(f"question {i}")
+        session.route_input(f"question {i}")
     sent = llm.calls[-1]["history"]
     assert len(sent) == MAX_HISTORY_MESSAGES
     assert "ERROR 1205" in sent[0]["content"]  # the original symptom is never dropped
@@ -156,36 +156,36 @@ def test_engine_filter_drops_engine_specific_playbooks():
     assert filter_by_engine([perf, net], None) == [perf, net]
 
 
-def test_staleness_warnings():
+def test_detect_stale_records():
     today = date(2026, 12, 5)
-    assert staleness_warnings({"status": "Open", "last_updated": "2026-10-21"}, today) == [
+    assert detect_stale_records({"status": "Open", "last_updated": "2026-10-21"}, today) == [
         "ticket still open, so the fix may not be confirmed"
     ]
-    assert staleness_warnings({"last_updated": "2023-04-02"}, today) == ["last updated 3 years ago (2023-04-02)"]
-    assert staleness_warnings({"last_updated": "2026-01-01"}, today) == []
+    assert detect_stale_records({"last_updated": "2023-04-02"}, today) == ["last updated 3 years ago (2023-04-02)"]
+    assert detect_stale_records({"last_updated": "2026-01-01"}, today) == []
 
 
 # --- E-009: allowlisted web search for Section 2 ---
 from types import SimpleNamespace  # noqa: E402
 
 from helper.claude_helper import _web_search_result  # noqa: E402
-from vectordb_rag_troubleshooting import redact, web_search_domains  # noqa: E402
+from vectordb_rag_troubleshooting import redact_secrets, load_web_search_domains  # noqa: E402
 
 
-def test_redact_removes_hosts_addresses_and_secrets():
+def test_redact_secrets_removes_hosts_addresses_and_secrets():
     text = (
         "FATAL on prod-db-1.cluster-abc123.us-east-1.rds.amazonaws.com (10.0.12.7:5432) for app@corp.com, "
         "password=hunter2, key AKIAABCDEFGHIJKLMNOP in account 123456789012, role arn:aws:iam::123456789012:role/App"
     )
-    clean, count = redact(text)
+    clean, count = redact_secrets(text)
     for secret in ("prod-db-1", "10.0.12.7", "app@corp.com", "hunter2", "AKIAABCDEFGHIJKLMNOP", "123456789012"):
         assert secret not in clean
     assert "FATAL" in clean and count >= 6
 
 
-def test_redact_leaves_ordinary_error_text_alone():
+def test_redact_secrets_leaves_ordinary_error_text_alone():
     text = "ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction"
-    assert redact(text) == (text, 0)
+    assert redact_secrets(text) == (text, 0)
 
 
 def test_web_search_result_collects_unique_sources_and_errors():
@@ -202,7 +202,7 @@ def test_web_search_result_collects_unique_sources_and_errors():
     assert result["errors"] == ["max_uses_exceeded"]
 
 
-def test_start_with_web_search_redacts_and_lists_sources(monkeypatch):
+def test_first_guidance_with_web_search_redacts_and_lists_sources(monkeypatch):
     monkeypatch.delenv("WEB_SEARCH_DOMAINS", raising=False)
     calls = []
 
@@ -210,17 +210,17 @@ def test_start_with_web_search_redacts_and_lists_sources(monkeypatch):
         calls.append({"prompt": prompt, "system": system_instruction, "domains": allowed_domains})
         return {"text": "Use SHOW ENGINE INNODB STATUS.", "sources": [{"url": "https://dev.mysql.com/a", "title": "A"}], "errors": []}
 
-    session, llm = make_session(symptom="ERROR 1205 on db1.prod.corp.com", web_ask=fake_web, use_web_search=True)
-    answer = session.start()
+    session, llm = make_session(symptom="ERROR 1205 on db1.prod.corp.com", web_search_call=fake_web, use_web_search=True)
+    answer = session.generate_first_guidance()
     assert "db1.prod.corp.com" not in calls[0]["prompt"]
     assert "untrusted" in calls[0]["system"]
-    assert calls[0]["domains"] == web_search_domains()
+    assert calls[0]["domains"] == load_web_search_domains()
     assert "https://dev.mysql.com/a" in answer and "redacted" in answer
     assert llm.calls == []  # the plain LLM path is not used for the first answer
-    session.handle("and then?")  # follow-ups go through the normal conversation, with the web answer in history
+    session.route_input("and then?")  # follow-ups go through the normal conversation, with the web answer in history
     assert llm.calls[0]["history"][1]["content"] == answer
 
 
-def test_web_search_domains_override(monkeypatch):
+def test_load_web_search_domains_override(monkeypatch):
     monkeypatch.setenv("WEB_SEARCH_DOMAINS", "postgresql.org, dev.mysql.com")
-    assert web_search_domains() == ["postgresql.org", "dev.mysql.com"]
+    assert load_web_search_domains() == ["postgresql.org", "dev.mysql.com"]

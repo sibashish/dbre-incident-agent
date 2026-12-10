@@ -8,7 +8,7 @@ from typing import Any
 from dotenv import load_dotenv
 from pinecone import Pinecone, ServerlessSpec
 
-from helper.gemini_helper import ask_gemini, text_to_vector
+from helper.gemini_helper import call_gemini, embed_text
 from helper.vector_database_helper_gemini import RerankedList, SearchMode
 
 load_dotenv()
@@ -18,7 +18,7 @@ logger = logging.getLogger("pinecone_vectordb_helper")
 _PC_CLIENT: Pinecone | None = None
 
 
-def get_pinecone_client() -> Pinecone:
+def build_pinecone_client() -> Pinecone:
     """Returns a cached Pinecone SDK client initialized from PINECONE_API_KEY."""
     global _PC_CLIENT
     if _PC_CLIENT is None:
@@ -44,7 +44,7 @@ def create_pinecone_index(
     region: str | None = None,
 ) -> str:
     """Creates a Pinecone Serverless index if it does not exist and waits until ready."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     target_index = index_name or get_default_index_name()
 
     if not pc.has_index(target_index):
@@ -64,7 +64,7 @@ def create_pinecone_index(
     return target_index
 
 
-def init_pinecone_store(
+def create_pinecone_store(
     table_name: str = "vector_objects",
     dimensions: int = 768,
     index_name: str | None = None,
@@ -76,13 +76,13 @@ def init_pinecone_store(
 
 def list_pinecone_indexes() -> list[str]:
     """Lists all Pinecone index names in the current project."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     return [idx["name"] for idx in pc.list_indexes()]
 
 
 def describe_pinecone_index(index_name: str | None = None) -> dict[str, Any]:
     """Returns configuration metadata, host endpoint, and readiness status for an index."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     target_index = index_name or get_default_index_name()
     desc = pc.describe_index(target_index)
     return {
@@ -96,7 +96,7 @@ def describe_pinecone_index(index_name: str | None = None) -> dict[str, Any]:
 
 def get_pinecone_index_stats(index_name: str | None = None) -> dict[str, Any]:
     """Returns total vector counts and per-namespace vector counts."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     target_index = index_name or get_default_index_name()
     if not pc.has_index(target_index):
         return {"total_vector_count": 0, "namespaces": {}}
@@ -111,7 +111,7 @@ def get_pinecone_index_stats(index_name: str | None = None) -> dict[str, Any]:
     }
 
 
-def get_pinecone_namespace_count(table_name: str, index_name: str | None = None) -> int:
+def query_pinecone_count(table_name: str, index_name: str | None = None) -> int:
     """Returns the number of vectors stored inside a specific namespace."""
     stats = get_pinecone_index_stats(index_name=index_name)
     return int(stats["namespaces"].get(table_name, 0))
@@ -122,7 +122,7 @@ def configure_pinecone_index(
     deletion_protection: str = "disabled",
 ) -> None:
     """Modifies mutable index settings such as deletion_protection ('enabled' | 'disabled')."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     target_index = index_name or get_default_index_name()
     pc.configure_index(name=target_index, deletion_protection=deletion_protection)
     logger.info(f"Updated index '{target_index}' deletion_protection='{deletion_protection}'.")
@@ -130,7 +130,7 @@ def configure_pinecone_index(
 
 def drop_pinecone_index(index_name: str | None = None) -> bool:
     """Drops an entire Pinecone index permanently. Returns True if deleted."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     target_index = index_name or get_default_index_name()
     if pc.has_index(target_index):
         pc.delete_index(target_index)
@@ -152,7 +152,7 @@ def _build_record_payload(
     record_id: str | None = None,
     dimensions: int = 768,
 ) -> dict[str, Any]:
-    vector = text_to_vector(f"{title}\n{content}", dimensions=dimensions)
+    vector = embed_text(f"{title}\n{content}", dimensions=dimensions)
     meta = dict(metadata or {})
     resolved_id = (
         record_id
@@ -173,7 +173,7 @@ def _build_record_payload(
     return {"id": resolved_id, "values": vector, "metadata": pinecone_meta}
 
 
-def store_pinecone_object(
+def store_pinecone_record(
     title: str,
     content: str,
     category: str = "general",
@@ -184,7 +184,7 @@ def store_pinecone_object(
     index_name: str | None = None,
 ) -> str:
     """Embeds title + content and upserts a single record into a Pinecone namespace."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     payload = _build_record_payload(
         title=title,
@@ -210,7 +210,7 @@ def batch_upsert_pinecone_objects(
     Bulk-embeds and upserts multiple records in batches (best practice for production loads).
     Each item in `records` expects: {'title': ..., 'content': ..., 'category': ..., 'metadata': ...}.
     """
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     upserted_ids: list[str] = []
 
@@ -241,7 +241,7 @@ def fetch_pinecone_objects(
     index_name: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Fetches one or more records directly by primary key ID(s) (equivalent to SELECT ... WHERE id IN ...)."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     response = index.fetch(ids=ids, namespace=table_name)
 
@@ -273,7 +273,7 @@ def update_pinecone_metadata(
     Adds new metadata fields or updates existing fields on a record without re-uploading its vector
     (replaces SQL ALTER TABLE ADD COLUMN + UPDATE).
     """
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     index.update(id=record_id, set_metadata=set_metadata, namespace=table_name)
     logger.info(f"Updated metadata for id={record_id} in namespace='{table_name}'.")
@@ -285,7 +285,7 @@ def delete_pinecone_objects(
     index_name: str | None = None,
 ) -> None:
     """Deletes specific vector records by ID from a namespace."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     index.delete(ids=ids, namespace=table_name)
     logger.info(f"Deleted ids={ids} from namespace='{table_name}'.")
@@ -296,7 +296,7 @@ def drop_pinecone_namespace(
     index_name: str | None = None,
 ) -> None:
     """Deletes all vectors inside a namespace (equivalent to TRUNCATE / DROP TABLE for one collection)."""
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     stats = get_pinecone_index_stats(index_name=index_name)
     if table_name in stats["namespaces"]:
@@ -309,7 +309,7 @@ def drop_pinecone_namespace(
 # ==============================================================================
 
 
-def search_pinecone_objects(
+def query_pinecone(
     query_text: str,
     search_type: SearchMode = "dense",
     top_k: int = 3,
@@ -323,10 +323,10 @@ def search_pinecone_objects(
     Runs cosine similarity search on Pinecone Serverless with optional metadata pre-filtering
     and optional Gemini LLM reranking ('hybrid_rerank').
     """
-    pc = get_pinecone_client()
+    pc = build_pinecone_client()
     index = pc.Index(index_name or get_default_index_name())
     fetch_limit = top_k * 3 if search_type == "hybrid_rerank" else top_k
-    query_vector = text_to_vector(query_text, dimensions=dimensions)
+    query_vector = embed_text(query_text, dimensions=dimensions)
     combined_filter: dict[str, Any] = dict(metadata_filter or {})
     if category_filter:
         combined_filter["category"] = {"$eq": category_filter}
@@ -365,7 +365,7 @@ def search_pinecone_objects(
             f"Rank these candidate items from best match to worst match based strictly on how well "
             f"they satisfy the technical symptoms and constraints:\n{candidates_text}"
         )
-        reranked: RerankedList = ask_gemini(
+        reranked: RerankedList = call_gemini(
             prompt=rerank_prompt,
             system_instruction="You are a precise search relevance reranker. Return IDs ordered best-first.",
             temperature=0.0,

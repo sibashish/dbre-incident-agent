@@ -10,7 +10,7 @@ from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
-from helper.gemini_helper import ask_gemini, text_to_vector
+from helper.gemini_helper import call_gemini, embed_text
 
 load_dotenv()
 
@@ -28,7 +28,7 @@ class RerankedList(BaseModel):
     ordered_ids: list[int]
 
 
-def get_aurora_password(secret_arn: str, region: str = "us-east-1") -> str:
+def fetch_aurora_password(secret_arn: str, region: str = "us-east-1") -> str:
     """Fetch and cache the auto-generated Aurora master password from AWS Secrets Manager."""
     if secret_arn not in _AURORA_PASSWORD_CACHE:
         client = boto3.client("secretsmanager", region_name=region)
@@ -37,7 +37,7 @@ def get_aurora_password(secret_arn: str, region: str = "us-east-1") -> str:
     return _AURORA_PASSWORD_CACHE[secret_arn]
 
 
-def get_pg_connection(
+def build_pg_connection(
     db_url: str | None = None,
     register_vec: bool = True,
     db_target: DbTarget | None = None,
@@ -53,7 +53,7 @@ def get_pg_connection(
     elif effective_target == "aurora":
         secret_arn = os.environ["AURORA_SECRET_ARN"]
         region = os.getenv("AWS_REGION", "us-east-1")
-        aurora_password = get_aurora_password(secret_arn, region=region)
+        aurora_password = fetch_aurora_password(secret_arn, region=region)
         conn = psycopg.connect(
             host=os.environ["AURORA_DB_HOST"],
             port=int(os.getenv("AURORA_DB_PORT", "5432")),
@@ -82,14 +82,14 @@ def get_pg_connection(
     return conn
 
 
-def init_vector_table(
+def create_vector_table(
     table_name: str = "vector_objects",
     dimensions: int = 768,
     db_url: str | None = None,
     db_target: DbTarget | None = None,
 ) -> None:
     """Enables pgvector, creates the storage table, and builds HNSW + GIN indexes."""
-    with get_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
+    with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
             conn.commit()
@@ -125,7 +125,7 @@ def init_vector_table(
     logger.info(f"Initialized '{table_name}' (dims={dimensions}) with HNSW + GIN indexes.")
 
 
-def store_vector_object(
+def store_pg_record(
     title: str,
     content: str,
     category: str = "general",
@@ -136,10 +136,10 @@ def store_vector_object(
     db_target: DbTarget | None = None,
 ) -> int:
     """Vectorizes content and stores the record + metadata in PostgreSQL, returning its new ID."""
-    vector = text_to_vector(f"{title}\n{content}", dimensions=dimensions)
+    vector = embed_text(f"{title}\n{content}", dimensions=dimensions)
     meta_payload = Jsonb(metadata or {})
 
-    with get_pg_connection(db_url, db_target=db_target) as conn:
+    with build_pg_connection(db_url, db_target=db_target) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -159,14 +159,14 @@ def store_vector_object(
     return new_id
 
 
-def get_vector_object(
+def query_pg_record(
     object_id: int,
     table_name: str = "vector_objects",
     db_url: str | None = None,
     db_target: DbTarget | None = None,
 ) -> dict[str, Any] | None:
     """Retrieves a single stored vector object and its metadata by primary key ID."""
-    with get_pg_connection(db_url, db_target=db_target) as conn:
+    with build_pg_connection(db_url, db_target=db_target) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 f"""
@@ -179,7 +179,7 @@ def get_vector_object(
             return cur.fetchone()
 
 
-def search_vector_objects(
+def query_pg_vectors(
     query_text: str,
     search_type: SearchMode = "hybrid",
     top_k: int = 3,
@@ -207,10 +207,10 @@ def search_vector_objects(
     filter_params: list[Any] = [category_filter] if category_filter else []
     fetch_limit = top_k * 3 if search_type == "hybrid_rerank" else top_k
 
-    with get_pg_connection(db_url, db_target=db_target) as conn:
+    with build_pg_connection(db_url, db_target=db_target) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             if search_type == "dense":
-                query_vector = text_to_vector(query_text, dimensions=dimensions)
+                query_vector = embed_text(query_text, dimensions=dimensions)
                 sql = f"""
                     SELECT
                         id, title, category, content, metadata,
@@ -244,7 +244,7 @@ def search_vector_objects(
                 results = cur.fetchall()
 
             else:
-                query_vector = text_to_vector(query_text, dimensions=dimensions)
+                query_vector = embed_text(query_text, dimensions=dimensions)
                 sql = f"""
                     WITH scored AS (
                         SELECT
@@ -289,7 +289,7 @@ ROUND(dense_score::numeric, 4) AS dense_score,
             f"Rank these candidate items from best match to worst match based strictly on how well "
             f"they satisfy the technical symptoms and constraints:\n{candidates_text}"
         )
-        reranked: RerankedList = ask_gemini(
+        reranked: RerankedList = call_gemini(
             prompt=rerank_prompt,
             system_instruction="You are a precise search relevance reranker. Return IDs ordered best-first.",
             temperature=0.0,

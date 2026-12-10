@@ -18,16 +18,16 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
    * Parses `--llm-provider`, defaulting to `$LLM_PROVIDER`, then `gemini`. It selects the LLM for the gate (step 6) and synthesis (step 7) only.
    * Verifies the backend is reachable: Pinecone by listing indexes; PostgreSQL by running `SELECT 1` with `connect_timeout=5`.
    * Prints a remediation command if local Docker is stopped, Aurora is paused or unreachable, `PINECONE_API_KEY` is missing, or AWS STS credentials have expired.
-2. **Store Setup and Seeding (`seed.py`, checked by `ensure_tables_ready`):** `seed.py --db-target <target>` initializes two collections through the backend dispatchers and loads them from `seed_data.py`: `dba_runbooks` (22 Jira-style tickets) and `dba_architecture_standards` (8 Confluence-style playbooks). At start-up the assistant only checks them: it stops on an empty store and warns on a stale one.
+2. **Store Setup and Seeding (`seed.py`, checked by `verify_stores_ready`):** `seed.py --db-target <target>` initializes two collections through the backend dispatchers and loads them from `seed_data.py`: `dba_runbooks` (22 Jira-style tickets) and `dba_architecture_standards` (8 Confluence-style playbooks). At start-up the assistant only checks them: it stops on an empty store and warns on a stale one.
    * **PostgreSQL:** creates the `vector` extension, `VECTOR(768)` tables, **HNSW** cosine indexes and **GIN** full-text indexes.
    * **Pinecone:** creates a 768-dimension cosine Serverless index if missing. Each table name becomes a **namespace**.
    * Seeding is non-interactive. Without flags `seed.py` fills only empty collections; `--reset` drops and reloads both; `--check` only reports. Every record carries `SEED_FINGERPRINT` (a hash of the seed data), so a collection with older data is reported as stale, and the evals refuse to run on it. On Pinecone, `seed.py` waits until the namespace reports every record, because writes are eventually consistent.
    * Tickets embed `KEY: summary` + description + root cause + resolution; playbooks embed `ID: title` + overview + how to diagnose + implementation. Comments and pre/post-implementation steps stay in metadata and are printed in Section 1.
-3. **Combined Title + Content Vectorization (`store_vector_object` / `store_pinecone_object`):**
+3. **Combined Title + Content Vectorization (`store_pg_record` / `store_pinecone_record`):**
    * Concatenates `f"{title}\n{content}"` before calling `gemini-embedding-001` (768 dimensions), so the embedding captures both error signatures in Jira subjects and root-cause details in runbook bodies.
    * Pinecone records use `jira_ref` / `standard_id` as their ID and are **upserted**. PostgreSQL rows are **inserted** with a `SERIAL` primary key.
-4. **Interactive Incident Capture (`run_multi_table_rag`):** Prompts the engineer for a database symptom in a continuous CLI loop (`exit`/`quit`/`q` to stop).
-5. **Dual-Collection Retrieval (RAG Step 1 — Retrieve):** Runs two lookups **one after the other** through `search_records()`. Each lookup embeds the symptom separately.
+4. **Interactive Incident Capture (`run_query`):** Prompts the engineer for a database symptom in a continuous CLI loop (`exit`/`quit`/`q` to stop).
+5. **Dual-Collection Retrieval (RAG Step 1 — Retrieve):** Runs two lookups **one after the other** through `query_vector_db()`. Each lookup embeds the symptom separately.
    * **`dba_runbooks`: hybrid search (`search_type="hybrid"`, `top_k=3`).** On PostgreSQL, the score is `alpha × dense + (1 − alpha) × sparse`, with `alpha=0.5`:
      * dense = cosine similarity (`1 − (embedding <=> query)`, HNSW).
      * sparse = keyword ranking (`ts_rank_cd(..., plainto_tsquery('simple', query))`, GIN).
@@ -36,13 +36,13 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
    * **Engine filter (tickets and engine-specific playbooks):** `detect_engine_family()` looks for exactly one engine family in the symptom (regex on words like `MySQL`, `InnoDB`, MySQL-style `ERROR 1205 (HY000)` codes, `PostgreSQL`, `pg_*`, `MongoDB`, `Redis`). If it finds one, the lookup over-fetches 3× and `filter_by_engine()` drops tickets whose `engine` metadata names a different engine. Multi-engine tickets stay; no or several detected engines means no filter. Playbooks with an `engines` metadata list (STD-CONN-01 and STD-PERF-02 list mysql and postgres) are filtered the same way, so the performance playbook can't be offered for an Oracle or MongoDB symptom; playbooks without the list (network, backup, security) apply to any engine. It runs after retrieval, so it works the same on every backend. `ENGINE_FILTER=off` disables it.
    * **`dba_architecture_standards`: dense search (`search_type="dense"`, `top_k=3`).** Returns the 3 closest internal Confluence playbooks as candidates. With only a few broad playbooks, similarity scores sit in a narrow band (about 0.65–0.82), and the right playbook was often ranked 2nd or 3rd, so the gate chooses among the top 3 instead of accepting or rejecting only the top hit.
    * **Known limitation:** `plainto_tsquery` requires *every* query token to match. Full error messages almost never match every token, so the sparse score is usually 0 and the hybrid score is exactly half the dense score. In the 2026-12-03 benchmark this happened on all 5 queries. Switching to OR-joined tokens is on the roadmap (see Pattern C).
-6. **Three-Tier Pydantic Scope & Relevance Gate (`RelevanceCheck`):** Steps 5 and 6 live in `retrieve_and_gate()`, which the eval suite also calls directly. It passes the symptom and raw candidates to `ask_llm()` **before printing any matches to stdout**. `ask_llm()` routes to `ask_gemini()` (`temperature=0.0`) or `ask_claude()` (Haiku 5.5 → Sonnet 5.5; `temperature` is ignored and `CLAUDE_EFFORT` sets thinking depth). The gate enforces three rules:
+6. **Three-Tier Pydantic Scope & Relevance Gate (`RelevanceCheck`):** Steps 5 and 6 live in `run_retrieval_and_gate()`, which the eval suite also calls directly. It passes the symptom and raw candidates to `call_llm()` **before printing any matches to stdout**. `call_llm()` routes to `call_gemini()` (`temperature=0.0`) or `call_claude()` (Haiku 5.5 → Sonnet 5.5; `temperature` is ignored and `CLAUDE_EFFORT` sets thinking depth). The gate enforces three rules:
    * Reject off-topic queries (`is_valid_db_issue`).
    * Pick at most one of the candidate standards (`relevant_standard_id`): the one whose own text names the symptom's category, judged by the categories it lists rather than by general relatedness.
    * Filter out false-positive Jira tickets (`relevant_jira_ids`), printing `No relevant Jira IDs found.` when none pass.
-7. **Two Separate Sections (RAG Steps 2 & 3 — Present & Generate):** Section 1 prints the gate-approved playbook (with its Confluence URL) and the verified Jira runbooks as stored, using `format_internal_references()`, with no LLM involvement. Section 2 is a separate `print_llm()` call on the same provider (`temperature=0.1` on Gemini) that receives the symptom only (`build_guidance_prompt()`), so stale internal content cannot leak into it. It prints a step-by-step plan labelled as general knowledge, once complete. The response is not streamed.
-8. **Follow-up Conversation (Section 3, `IncidentSession`):** After the answer, the incident stays open in a loop (`run_session()`). Free-text follow-ups go to the same provider with the conversation history (`ask_llm(..., history=...)`), trimmed to `MAX_HISTORY_MESSAGES` while always keeping the first exchange. Internal records stay pinned and reach the LLM only through `/compare <ID>`, which sends one record verbatim and asks where it agrees or differs. `/search <text>` re-runs retrieval and the gate and replaces the pinned references; `/sources`, `/summary` and `/new` complete the set. The session logic never calls `input()`, so unit tests drive it with a fake LLM.
-9. **Optional Allowlisted Web Search (Section 2):** With `--web-search` and the Claude provider, the first Section 2 answer is generated by `ask_claude_web_search()`: the basic `web_search_20250305` server tool with `allowed_domains` (documentation sites only), `max_uses=3`, and `pause_turn` continuation. Before the call, `redact()` strips hostnames, IPs, emails, AWS account IDs, ARNs, access keys and password values from the symptom so they never reach a search engine. The system prompt treats web pages as untrusted and asks for attribution; cited URLs are collected from the response's `web_search_result_location` citations and printed under the answer, and search errors (returned inside a 200 response) are reported. Off by default.
+7. **Two Separate Sections (RAG Steps 2 & 3 — Present & Generate):** Section 1 prints the gate-approved playbook (with its Confluence URL) and the verified Jira runbooks as stored, using `compose_internal_references()`, with no LLM involvement. Section 2 is a separate `print_llm()` call on the same provider (`temperature=0.1` on Gemini) that receives the symptom only (`build_guidance_prompt()`), so stale internal content cannot leak into it. It prints a step-by-step plan labelled as general knowledge, once complete. The response is not streamed.
+8. **Follow-up Conversation (Section 3, `IncidentSession`):** After the answer, the incident stays open in a loop (`run_session()`). Free-text follow-ups go to the same provider with the conversation history (`call_llm(..., history=...)`), trimmed to `MAX_HISTORY_MESSAGES` while always keeping the first exchange. Internal records stay pinned and reach the LLM only through `/compare <ID>`, which sends one record verbatim and asks where it agrees or differs. `/search <text>` re-runs retrieval and the gate and replaces the pinned references; `/sources`, `/summary` and `/new` complete the set. The session logic never calls `input()`, so unit tests drive it with a fake LLM.
+9. **Optional Allowlisted Web Search (Section 2):** With `--web-search` and the Claude provider, the first Section 2 answer is generated by `call_claude_web_search()`: the basic `web_search_20250305` server tool with `allowed_domains` (documentation sites only), `max_uses=3`, and `pause_turn` continuation. Before the call, `redact_secrets()` strips hostnames, IPs, emails, AWS account IDs, ARNs, access keys and password values from the symptom so they never reach a search engine. The system prompt treats web pages as untrusted and asks for attribution; cited URLs are collected from the response's `web_search_result_location` citations and printed under the answer, and search errors (returned inside a 200 response) are reported. Off by default.
 10. **File Telemetry Logging:** Every Gemini and Claude call logs to `gemini_telemetry.log`, not stdout:
    * Generation calls: model, latency (ms) and input/output token counts. Claude calls also log the effort level and stop reason.
    * Embedding calls: model, dimensions and latency.
@@ -54,11 +54,11 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
 
 | **Component / Concept** | **Implementation Details** | **Why It Matters in Production** |
 |---|---|---|
-| **Storage-Agnostic Dispatchers** | `init_store`, `get_store_count`, `store_record` and `search_records` route on `vectordb_type`. Every backend returns hits as `{id, title, category, content, metadata, score}`. | RAG orchestration, guardrails and prompts are written once. A new backend only needs a helper module (see [`how_to_add_a_new_vector_database_in_backend.md`](how_to_add_a_new_vector_database_in_backend.md)). |
+| **Storage-Agnostic Dispatchers** | `create_store`, `query_store_count`, `store_record` and `query_vector_db` route on `vectordb_type`. Every backend returns hits as `{id, title, category, content, metadata, score}`. | RAG orchestration, guardrails and prompts are written once. A new backend only needs a helper module (see [`how_to_add_a_new_vector_database_in_backend.md`](how_to_add_a_new_vector_database_in_backend.md)). |
 | **PostgreSQL 17 / AWS Aurora + `pgvector`** | `--db-target docker` uses `localhost:5432`. `--db-target aurora` uses `sslmode=verify-full` with `certs/global-bundle.pem`, plus a Secrets Manager password lookup cached in-process (`_AURORA_PASSWORD_CACHE`). | The same code runs on a laptop and on AWS Aurora, with no ETL. Each search opens a new connection, so cloud latency is dominated by TLS setup (~4.7s per query vs ~0.5s on Docker in the benchmark). |
 | **Pinecone Serverless** | One 768-dim cosine index (`PINECONE_INDEX_NAME`) with one namespace per table. Supports metadata pre-filtering and optional `hybrid_rerank` via Gemini. | Managed vector store with no database to operate. Dense scores matched Docker pgvector to 4 decimal places in the benchmark. |
 | **Hybrid Search (`HNSW` + `GIN`)** | Blends HNSW cosine similarity (`<=>`) with `'simple'` GIN full-text search (`ts_rank_cd` + `plainto_tsquery`) on PostgreSQL. | Designed to boost exact error codes and object names. Currently limited by `plainto_tsquery`'s every-token-must-match rule (see Step 5). |
-| **LLM Provider Dispatch (`helper/llm.py`)** | `ask_llm` / `print_llm` route on `provider` (`gemini` \| `claude`), each with its own model fallback list and the same return contract (text or a validated Pydantic object). | The gate and synthesis can be compared across providers with the same eval, and switching providers is a flag, not a code change. Claude has no embedding model, so vectors stay on Gemini and no re-indexing is needed. |
+| **LLM Provider Dispatch (`helper/llm.py`)** | `call_llm` routes on `provider` (`gemini` \| `claude`), each with its own model fallback list and the same return contract (text or a validated Pydantic object). | The gate and synthesis can be compared across providers with the same eval, and switching providers is a flag, not a code change. Claude has no embedding model, so vectors stay on Gemini and no re-indexing is needed. |
 | **Combined `title + content` Embeddings** | Embeds `f"{title}\n{content}"` via `gemini-embedding-001` (768 dims) on every backend. | Error phrases in Jira titles (`ERROR: relation does not exist`) directly boost vector recall. |
 | **Pre-Flight Health & Auth Checks** | `verify_target_available()` covers all three backends. It catches `OperationalError`, missing env vars, a missing `PINECONE_API_KEY` and expired AWS STS credentials. | Prevents silent TCP hangs and cryptic stack traces during live incident response. |
 | **Three-Tier Pydantic Guardrail** | Evaluates candidates via `RelevanceCheck` (`BaseModel`) on the selected provider (Gemini at `temperature=0.0`) before displaying or injecting context. | Vector scores alone can't do this. In the benchmark, an off-topic query scored 0.6767, and a wrong-engine ticket outranked the correct one by 0.0084. |
@@ -79,8 +79,8 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
   * Generate a fresh 768-dimension embedding of `f"{title}\n{content}"`.
   * Upsert by `jira_ref`, so updated post-mortems replace stale vectors.
 * **Upserts need different work per backend:**
-  * **Pinecone:** already upserts by ID (`store_pinecone_object`).
-  * **PostgreSQL:** `store_vector_object()` only inserts. It needs a unique index such as `CREATE UNIQUE INDEX ON dba_runbooks ((metadata->>'jira_ref'))` and an `INSERT … ON CONFLICT … DO UPDATE`. Otherwise every re-sync adds a duplicate row.
+  * **Pinecone:** already upserts by ID (`store_pinecone_record`).
+  * **PostgreSQL:** `store_pg_record()` only inserts. It needs a unique index such as `CREATE UNIQUE INDEX ON dba_runbooks ((metadata->>'jira_ref'))` and an `INSERT … ON CONFLICT … DO UPDATE`. Otherwise every re-sync adds a duplicate row.
 
 ### B. Confluence Playbook Sync (`dba_architecture_standards`)
 * **Confluence REST API + Section-Level Chunking:** A scheduled sync job scans the designated DBRE Confluence spaces (`Database Connectivity`, `Performance Tuning`, `Network`, `Backup & Recovery`, `Security`). It uses each page's `version.number` / `lastUpdated` timestamp to detect changes.
@@ -123,7 +123,7 @@ def verify_target_available(vectordb_type: str) -> None:
             sys.exit(1)
 
     try:
-        with get_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
+        with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1;")
     except KeyError as missing_env:
@@ -175,12 +175,12 @@ def store_record(
     vectordb_type: str,
 ) -> None:
     if vectordb_type == "pinecone":
-        store_pinecone_object(title, content, category, metadata, table_name=table_name)
+        store_pinecone_record(title, content, category, metadata, table_name=table_name)
     else:
-        store_vector_object(title, content, category, metadata, table_name=table_name, db_target=vectordb_type)
+        store_pg_record(title, content, category, metadata, table_name=table_name, db_target=vectordb_type)
 
 
-def search_records(
+def query_vector_db(
     query_text: str,
     search_type: str,
     top_k: int,
@@ -189,8 +189,8 @@ def search_records(
 ) -> list[dict]:
     if vectordb_type == "pinecone":
         effective_mode = "dense" if search_type in ("dense", "sparse", "hybrid") else search_type
-        return search_pinecone_objects(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
-    return search_vector_objects(
+        return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
+    return query_pg_vectors(
         query_text, search_type=search_type, top_k=top_k, table_name=table_name, db_target=vectordb_type
     )
 ```
@@ -198,7 +198,7 @@ def search_records(
 The PostgreSQL storage helper (`helper/vector_database_helper_gemini.py`):
 
 ```python
-def store_vector_object(
+def store_pg_record(
     title: str,
     content: str,
     category: str = "general",
@@ -209,10 +209,10 @@ def store_vector_object(
     db_target: DbTarget | None = None,
 ) -> int:
     """Vectorizes content and stores the record + metadata in PostgreSQL, returning its new ID."""
-    vector = text_to_vector(f"{title}\n{content}", dimensions=dimensions)
+    vector = embed_text(f"{title}\n{content}", dimensions=dimensions)
     meta_payload = Jsonb(metadata or {})
 
-    with get_pg_connection(db_url, db_target=db_target) as conn:
+    with build_pg_connection(db_url, db_target=db_target) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -233,11 +233,11 @@ def store_vector_object(
 ```
 
 ### Pattern C: Hybrid Retrieval + Three-Tier Pydantic Gate (Post-Gate-Only Output)
-Runs hybrid search (`top_k=3`) on `dba_runbooks` and dense search (`top_k=3`) on `dba_architecture_standards` through the dispatcher. Only candidates verified by `RelevanceCheck` are displayed. Retrieval and the gate are in `retrieve_and_gate()`; the printing is in `run_multi_table_rag()`.
+Runs hybrid search (`top_k=3`) on `dba_runbooks` and dense search (`top_k=3`) on `dba_architecture_standards` through the dispatcher. Only candidates verified by `RelevanceCheck` are displayed. Retrieval and the gate are in `run_retrieval_and_gate()`; the printing is in `run_query()`.
 
 ```python
-# retrieve_and_gate(symptom, vectordb_type, llm_provider)
-runbook_hits = search_records(
+# run_retrieval_and_gate(symptom, vectordb_type, llm_provider)
+runbook_hits = query_vector_db(
     query_text=symptom,
     search_type="hybrid",
     top_k=3,
@@ -245,7 +245,7 @@ runbook_hits = search_records(
     vectordb_type=vectordb_type,
 )
 
-standard_hits = search_records(
+standard_hits = query_vector_db(
     query_text=symptom,
     search_type="dense",
     top_k=3,
@@ -253,7 +253,7 @@ standard_hits = search_records(
     vectordb_type=vectordb_type,
 )
 
-gate: RelevanceCheck = ask_llm(
+gate: RelevanceCheck = call_llm(
     prompt=gate_prompt,
     system_instruction="You are a strict technical triage gatekeeper. Reject off-topic queries and loosely related matches.",
     temperature=0.0,
@@ -261,7 +261,7 @@ gate: RelevanceCheck = ask_llm(
     provider=llm_provider,
 )
 
-# run_multi_table_rag(vectordb_type, llm_provider)
+# run_query(vectordb_type, llm_provider)
 if not gate.is_valid_db_issue:
     print("\nOff-topic query detected: This assistant only handles database and cloud infrastructure troubleshooting.")
     print("-" * 65)
@@ -297,10 +297,10 @@ augmented_prompt = (
     "3. Do not fabricate internal policies or ticket numbers."
 )
 
-print_llm(
+print(call_llm(
     prompt=augmented_prompt,
     system_instruction="You are a Senior Database Reliability Engineer delivering grounded, actionable incident guidance.",
     temperature=0.1,
     provider=llm_provider,
-)
+))
 ```

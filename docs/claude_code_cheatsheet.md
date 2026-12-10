@@ -30,7 +30,7 @@ Other useful files:
 Keep it short (well under ~200 lines). Include only what Claude can't work out by reading the code, because everything in it is loaded into every session:
 
 - **Exact commands:** how to set up, run, test and lint. For this repo: `source .venv/bin/activate`, `docker compose up -d postgres-pgvector`, `RUN_EVALS=1 pytest -s`.
-- **Architecture that spans files:** e.g. the vector-backend dispatchers and the `ask_llm` provider switch, and the hit schema every backend must return.
+- **Architecture that spans files:** e.g. the vector-backend dispatchers and the `call_llm` provider switch, and the hit schema every backend must return.
 - **Conventions:** Pydantic models for structured LLM output, logging to `gemini_telemetry.log` instead of stdout, how errors are handled.
 - **Hard rules ("never"):** "Never run `terraform apply` or `destroy` without confirmation", "Never drop non-sample tables", "Never print or commit API keys", "Commit and push only when asked".
 - **Cost and safety reminders:** "Stop Aurora after testing: `aws rds stop-db-cluster --db-cluster-identifier fde-pgvector-dev`".
@@ -80,7 +80,7 @@ claude --model <model>          # pick the model at startup
 - **Plan before you build.** For multi-file changes, switch to plan mode (`Shift + Tab` until it shows plan mode). Claude reads code and proposes a plan without editing anything. Review the plan, then let it implement.
 - **Give a verification target.** Tell Claude how it will know it's done: "Make the change, then run `RUN_EVALS=1 LLM_PROVIDER=claude pytest -s` and iterate until all 6 tests pass and the baseline comparison shows no regressed cases."
 - **Ask for evidence, not just a summary.** "Show me the failing test output", "Which model answered these calls? Check `gemini_telemetry.log`". This catches confident-but-wrong answers early.
-- **Use subagents for heavy reading.** "Use a subagent to find every place that calls `ask_gemini` directly." The subagent does the file reading in its own context and returns only the answer, which keeps your main conversation small.
+- **Use subagents for heavy reading.** "Use a subagent to find every place that calls `call_gemini` directly." The subagent does the file reading in its own context and returns only the answer, which keeps your main conversation small.
 - **Keep sessions focused.** `/clear` between unrelated tasks. For long tasks, `/compact` with a focus when the conversation gets long, rather than starting over.
 - **Write durable lessons into CLAUDE.md.** When you correct Claude twice about the same thing (e.g. stale AWS environment variables), add one line to CLAUDE.md so the next session knows.
 - **Review before committing.** Ask for the diff (`! git diff`), or run `/code-review` if your version has it, before you approve a commit or push.

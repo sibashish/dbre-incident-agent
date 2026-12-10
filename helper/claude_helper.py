@@ -38,7 +38,7 @@ def _get_client() -> anthropic.Anthropic:
     return _client
 
 
-def ask_claude(
+def call_claude(
     prompt: str,
     system_instruction: str = DEFAULT_SYSTEM_ROLE,
     temperature: float | None = None,
@@ -49,7 +49,7 @@ def ask_claude(
     history: list[dict] | None = None,
 ) -> str | T:
     """
-    Sends a prompt to Claude with the same contract as ask_gemini():
+    Sends a prompt to Claude with the same contract as call_gemini():
     - Automatic model fallback (DEFAULT_CLAUDE_MODELS) on errors, refusals, and truncation
     - Optional Pydantic structured JSON output (response_schema)
     - File-based latency and token usage telemetry logging
@@ -126,7 +126,7 @@ def _web_search_result(blocks: list) -> dict:
     return {"text": "".join(text), "sources": sources, "errors": errors}
 
 
-def ask_claude_web_search(
+def call_claude_web_search(
     prompt: str,
     system_instruction: str = DEFAULT_SYSTEM_ROLE,
     allowed_domains: list[str] | None = None,
@@ -192,20 +192,3 @@ def ask_claude_web_search(
                 f"({type(e).__name__}). Falling back to {models_to_try[idx + 1]}..."
             )
             time.sleep(1)
-
-def print_claude(
-    prompt: str,
-    system_instruction: str = DEFAULT_SYSTEM_ROLE,
-    temperature: float | None = None,
-    model: str | None = None,
-    effort: str = DEFAULT_EFFORT,
-) -> None:
-    """Executes ask_claude() for text output and prints directly to the console."""
-    result = ask_claude(
-        prompt=prompt,
-        system_instruction=system_instruction,
-        temperature=temperature,
-        model=model,
-        effort=effort,
-    )
-    print(result)

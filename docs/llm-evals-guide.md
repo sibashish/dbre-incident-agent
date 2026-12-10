@@ -8,7 +8,7 @@ How the gate eval in `evals/` works, what it found, and how to run it. It covers
 
 | Piece | Location |
 | :--- | :--- |
-| System under test | `retrieve_and_gate()` in `vectordb_rag_troubleshooting.py` |
+| System under test | `run_retrieval_and_gate()` in `vectordb_rag_troubleshooting.py` |
 | Golden set (61 cases in 5 groups: 47 earlier cases, including 16 held-out `hold2-*` cases never used for tuning, plus 14 `seed-*` cases for the E-020 seed data; the earlier `hold-*` cases are retired as held-out) | `evals/triage_golden.json` |
 | Runner, scorers, thresholds | `evals/test_triage_gate.py` |
 | Baseline comparison (printed after each run) | `evals/compare_baseline.py` |

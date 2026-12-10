@@ -73,12 +73,7 @@ DEFAULT_SYSTEM_ROLE = "You are a concise, accurate technical and analytical AI a
 T = TypeVar("T", bound=BaseModel)
 
 
-def format_prompt(template: str, **kwargs) -> str:
-    """Safely injects dynamic runtime variables into a prompt template."""
-    return template.format(**kwargs)
-
-
-def ask_gemini(
+def call_gemini(
     prompt: str,
     system_instruction: str = DEFAULT_SYSTEM_ROLE,
     temperature: float = 0.2,
@@ -168,21 +163,6 @@ def ask_gemini(
                 break
 
 
-def print_gemini(
-    prompt: str,
-    system_instruction: str = DEFAULT_SYSTEM_ROLE,
-    temperature: float = 0.2,
-    model: str | None = None,
-) -> None:
-    """Executes ask_gemini() for text output and prints directly to the console."""
-    result = ask_gemini(
-        prompt=prompt,
-        system_instruction=system_instruction,
-        temperature=temperature,
-        model=model,
-    )
-    print(result)
-
 def _embedding_cache_key(model: str, dimensions: int, task_type: str, text: str) -> str:
     return hashlib.sha256(f"{model}|{dimensions}|{task_type}|{text}".encode("utf-8")).hexdigest()
 
@@ -225,7 +205,7 @@ def _embedding_cache_put(key: str, model: str, vector: list[float]) -> None:
 
 
 # The following is for converting text to vector
-def text_to_vector(
+def embed_text(
     text: str,
     dimensions: int = 768,
     task_type: str = "SEMANTIC_SIMILARITY",

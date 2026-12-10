@@ -3,22 +3,22 @@ Provider-neutral LLM entry point. Mirrors the vector-backend dispatchers: caller
 `provider` (or set LLM_PROVIDER) and get the same return contract from every provider.
 
 Embeddings are not dispatched here: Claude has no embedding model, so every store keeps
-using Gemini's text_to_vector() (768 dims).
+using Gemini's embed_text() (768 dims).
 """
 import os
 from typing import Type, TypeVar
 
 from pydantic import BaseModel
 
-from helper.claude_helper import ask_claude
-from helper.gemini_helper import DEFAULT_SYSTEM_ROLE, ask_gemini
+from helper.claude_helper import call_claude
+from helper.gemini_helper import DEFAULT_SYSTEM_ROLE, call_gemini
 
 LLM_PROVIDERS = ("gemini", "claude")
 
 T = TypeVar("T", bound=BaseModel)
 
 
-def resolve_provider(provider: str | None = None) -> str:
+def select_llm_provider(provider: str | None = None) -> str:
     """Returns the explicit provider, else $LLM_PROVIDER, else 'gemini'."""
     resolved = (provider or os.getenv("LLM_PROVIDER") or "gemini").lower()
     if resolved not in LLM_PROVIDERS:
@@ -26,7 +26,7 @@ def resolve_provider(provider: str | None = None) -> str:
     return resolved
 
 
-def ask_llm(
+def call_llm(
     prompt: str,
     system_instruction: str = DEFAULT_SYSTEM_ROLE,
     temperature: float = 0.2,
@@ -35,13 +35,13 @@ def ask_llm(
     provider: str | None = None,
     history: list[dict] | None = None,
 ) -> str | T:
-    """Routes to ask_gemini() or ask_claude(). `model` overrides that provider's fallback list.
+    """Routes to call_gemini() or call_claude(). `model` overrides that provider's fallback list.
 
     `history` is the conversation so far as [{"role": "user" | "assistant", "content": str}], oldest first;
     `prompt` is the new user turn.
     """
-    if resolve_provider(provider) == "claude":
-        return ask_claude(
+    if select_llm_provider(provider) == "claude":
+        return call_claude(
             prompt=prompt,
             system_instruction=system_instruction,
             temperature=temperature,
@@ -49,30 +49,11 @@ def ask_llm(
             response_schema=response_schema,
             history=history,
         )
-    return ask_gemini(
+    return call_gemini(
         prompt=prompt,
         system_instruction=system_instruction,
         temperature=temperature,
         model=model,
         response_schema=response_schema,
         history=history,
-    )
-
-
-def print_llm(
-    prompt: str,
-    system_instruction: str = DEFAULT_SYSTEM_ROLE,
-    temperature: float = 0.2,
-    model: str | None = None,
-    provider: str | None = None,
-) -> None:
-    """Executes ask_llm() for text output and prints directly to the console."""
-    print(
-        ask_llm(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            temperature=temperature,
-            model=model,
-            provider=provider,
-        )
     )

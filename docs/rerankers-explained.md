@@ -19,19 +19,19 @@ This is called **two-stage retrieval**. Stage 1 is built for recall (don't miss 
 
 ## 2. The LLM reranker that already existed
 
-`search_records()` in `vectordb_rag_troubleshooting.py` accepts a `hybrid_rerank` mode. On the PostgreSQL backends it fetches `top_k * 3` hybrid candidates, then asks Gemini to order them through a Pydantic schema (`helper/vector_database_helper_gemini.py`):
+`query_vector_db()` in `vectordb_rag_troubleshooting.py` accepts a `hybrid_rerank` mode. On the PostgreSQL backends it fetches `top_k * 3` hybrid candidates, then asks Gemini to order them through a Pydantic schema (`helper/vector_database_helper_gemini.py`):
 
 ```python
 class RerankedList(BaseModel):
     ordered_ids: list[int]
 
-# ... inside search_vector_objects(), after the hybrid query ...
+# ... inside query_pg_vectors(), after the hybrid query ...
 if search_type == "hybrid_rerank" and len(results) > 1:
     candidates_text = "\n".join(
         f"ID={r['id']} | Title: {r['title']} | Desc: {r['content']} | Meta: {r['metadata']}"
         for r in results
     )
-    reranked: RerankedList = ask_gemini(
+    reranked: RerankedList = call_gemini(
         prompt=rerank_prompt,
         system_instruction="You are a precise search relevance reranker. Return IDs ordered best-first.",
         temperature=0.0,
@@ -43,7 +43,7 @@ if search_type == "hybrid_rerank" and len(results) > 1:
     results = (ordered + remaining)[:top_k]
 ```
 
-It is invoked as a search mode (`search_records(..., search_type="hybrid_rerank", ...)`), but the RAG flow (`retrieve_and_gate()`) never used it.
+It is invoked as a search mode (`query_vector_db(..., search_type="hybrid_rerank", ...)`), but the RAG flow (`run_retrieval_and_gate()`) never used it.
 
 ## 3. Why a cross-encoder, and where it sits
 
@@ -60,8 +60,8 @@ The evals showed that the LLM-driven steps are the unstable ones, so a determini
 
 ```mermaid
 flowchart LR
-    Q[User symptom] --> R1[search_records: runbooks<br/>hybrid, over-fetch 9]
-    Q --> S1[search_records: playbooks<br/>dense, top 3]
+    Q[User symptom] --> R1[query_vector_db: runbooks<br/>hybrid, over-fetch 9]
+    Q --> S1[query_vector_db: playbooks<br/>dense, top 3]
     R1 --> X[Cross-encoder rerank<br/>keep top 3]
     X --> G[RelevanceCheck gate<br/>LLM decides]
     S1 --> G
@@ -142,13 +142,13 @@ The reranker fixes the ordering; the gate had already rejected the near-duplicat
 
 | Where | What |
 | :--- | :--- |
-| `helper/reranker_helper.py` | `reranker_enabled()`, `reranker_label()` (model@revision for results), `_load_model()` (lazy import, one load per process), `_hit_text()`, `rerank_hits(query, hits, top_k)` |
-| `vectordb_rag_troubleshooting.py` | `retrieve_and_gate()` over-fetches `RERANK_FETCH_K` runbooks and reranks them to 3; `--reranker off|bge` CLI flag |
+| `helper/reranker_helper.py` | `is_reranker_enabled()`, `to_reranker_label()` (model@revision for results), `_load_model()` (lazy import, one load per process), `_hit_text()`, `rerank_with_cross_encoder(query, hits, top_k)` |
+| `vectordb_rag_troubleshooting.py` | `run_retrieval_and_gate()` over-fetches `RERANK_FETCH_K` runbooks and reranks them to 3; `--reranker off|bge` CLI flag |
 | `evals/test_triage_gate.py` | `*-bge.json` results files, `reranker` field, `top_rerank_jira` per case, three ranking metrics (`jira_top1_rate`, `forbidden_top1_rate`, `standard_top1_rate`) |
 | `evals/compare_baseline.py` | `--baseline <file>`; reranked runs compare against the committed non-reranked baseline automatically |
 | `requirements-reranker.txt` | Optional dependency (`sentence-transformers`, which pulls in PyTorch) |
 
-No backend changes were needed: the reranker works on the hits `search_records()` already returns and keeps the shared hit shape `{id, title, category, content, metadata, score}`, adding only `rerank_score`. Docker, Aurora and Pinecone all work unchanged.
+No backend changes were needed: the reranker works on the hits `query_vector_db()` already returns and keeps the shared hit shape `{id, title, category, content, metadata, score}`, adding only `rerank_score`. Docker, Aurora and Pinecone all work unchanged.
 
 The core of `helper/reranker_helper.py`:
 
@@ -162,30 +162,30 @@ def _hit_text(hit: dict) -> str:
     title = f"{hit['title']} ({engine})" if engine else hit["title"]
     return f"{title}. {hit['content']}"
 
-def rerank_hits(query: str, hits: list[dict], top_k: int) -> list[dict]:
+def rerank_with_cross_encoder(query: str, hits: list[dict], top_k: int) -> list[dict]:
     scores = _load_model().predict([(query, _hit_text(h)) for h in hits], show_progress_bar=False)
     for hit, score in zip(hits, scores):
         hit["rerank_score"] = round(float(score), 4)
     return sorted(hits, key=lambda h: h["rerank_score"], reverse=True)[:top_k]
 ```
 
-And the change in `retrieve_and_gate()`:
+And the change in `run_retrieval_and_gate()`:
 
 ```python
-rerank = reranker_enabled()
+rerank = is_reranker_enabled()
 
-runbook_hits = search_records(
+runbook_hits = query_vector_db(
     query_text=symptom, search_type="hybrid",
     top_k=RERANK_FETCH_K if rerank else 3,
     table_name=RUNBOOKS_TABLE, vectordb_type=vectordb_type,
 )
-standard_hits = search_records(          # playbooks keep vector order
+standard_hits = query_vector_db(          # playbooks keep vector order
     query_text=symptom, search_type="dense", top_k=3,
     table_name=STANDARDS_TABLE, vectordb_type=vectordb_type,
 )
 
 if rerank:
-    runbook_hits = rerank_hits(symptom, runbook_hits, top_k=3)
+    runbook_hits = rerank_with_cross_encoder(symptom, runbook_hits, top_k=3)
 ```
 
 ## 6. How it is invoked

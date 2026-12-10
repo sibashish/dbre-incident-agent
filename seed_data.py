@@ -549,7 +549,7 @@ PLAYBOOKS = [
 ]
 
 
-def ticket_record(ticket: dict) -> tuple[str, str, str, dict]:
+def to_ticket_record(ticket: dict) -> tuple[str, str, str, dict]:
     """(title, content, category, metadata) for one ticket, as store_record() takes them."""
     content = (
         f"{ticket['key']}: {ticket['summary']}\n"
@@ -572,7 +572,7 @@ def ticket_record(ticket: dict) -> tuple[str, str, str, dict]:
     return ticket["summary"], content, ticket["category"], metadata
 
 
-def playbook_record(playbook: dict) -> tuple[str, str, str, dict]:
+def to_playbook_record(playbook: dict) -> tuple[str, str, str, dict]:
     """(title, content, category, metadata) for one playbook. A missing `engines` list means any engine."""
     content = (
         f"{playbook['standard_id']}: {playbook['title']}\n"
@@ -594,8 +594,8 @@ def playbook_record(playbook: dict) -> tuple[str, str, str, dict]:
     return playbook["title"], content, playbook["category"], metadata
 
 
-RUNBOOK_RECORDS = [ticket_record(t) for t in TICKETS]
-PLAYBOOK_RECORDS = [playbook_record(p) for p in PLAYBOOKS]
+RUNBOOK_RECORDS = [to_ticket_record(t) for t in TICKETS]
+PLAYBOOK_RECORDS = [to_playbook_record(p) for p in PLAYBOOKS]
 
 # Changes whenever any record changes; seed.py stores it on every record so stale stores can be detected
 SEED_FINGERPRINT = hashlib.sha256(

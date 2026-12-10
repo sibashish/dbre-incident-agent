@@ -38,7 +38,7 @@ Two LLM calls per question: the gate, and Section 2. Section 2 never sees the in
 flowchart TD
     U[User: database incident symptom] --> CLI["vectordb_rag_troubleshooting.py<br/>--db-target docker | aurora | pinecone<br/>--llm-provider gemini | claude"]
 
-    CLI --> DISP{"Adapter dispatchers<br/>init_store · get_store_count<br/>store_record · search_records"}
+    CLI --> DISP{"Adapter dispatchers<br/>create_store · query_store_count<br/>store_record · query_vector_db"}
 
     DISP -->|docker| PGH["helper/vector_database_helper_gemini.py"]
     DISP -->|aurora| PGH
@@ -71,9 +71,9 @@ flowchart TD
     GATE -->|symptom only| SEC2[Section 2: AI guidance<br/>general knowledge, labelled unverified]
     SEC2 --> SEC3[Section 3: follow-up conversation<br/>/sources /search /compare /summary /new]
 
-    LLM{{"helper/llm.py<br/>ask_llm · print_llm<br/>provider = --llm-provider / LLM_PROVIDER"}}
-    GEM{{"helper/gemini_helper.py<br/>ask_gemini · text_to_vector<br/>model fallback · 15s timeout"}}
-    CLA{{"helper/claude_helper.py<br/>ask_claude<br/>Haiku 5.5 → Sonnet 5.5 fallback"}}
+    LLM{{"helper/llm.py<br/>call_llm<br/>provider = --llm-provider / LLM_PROVIDER"}}
+    GEM{{"helper/gemini_helper.py<br/>call_gemini · embed_text<br/>model fallback · 15s timeout"}}
+    CLA{{"helper/claude_helper.py<br/>call_claude<br/>Haiku 5.5 → Sonnet 5.5 fallback"}}
     GATE -.-> LLM
     SEC2 -.-> LLM
     LLM -.gemini.-> GEM
@@ -109,31 +109,31 @@ flowchart TD
    Internal records reach the AI only through `/compare`, so Section 2 stays independent unless you ask.
 5. **Optional web search for Section 2** (`--llm-provider claude --web-search`, off by default): the AI may search an allowlist of documentation sites (PostgreSQL, MySQL, MariaDB, AWS, Google Cloud, Microsoft, Percona docs and DBA Stack Exchange; override with `WEB_SEARCH_DOMAINS`) and lists the URLs it cited. Hostnames, IPs, emails, account IDs, ARNs, keys and passwords are redacted from the symptom before any search, web content is treated as untrusted, and searches are capped at 3 per answer ($10 per 1,000 searches on top of tokens). Claude only: Gemini's search grounding can't be limited to an allowlist.
 
-The stores are filled by `seed.py`, not by the assistant (see [Seeding the stores](#seeding-the-stores-seedpy)). At start-up, `ensure_tables_ready()` stops if a store is empty and warns if it holds older seed data. Before anything runs, `verify_target_available()` checks the chosen backend and prints a specific fix if it is down (container not running, Aurora cluster stopped, expired STS credentials, missing API key).
+The stores are filled by `seed.py`, not by the assistant (see [Seeding the stores](#seeding-the-stores-seedpy)). At start-up, `verify_stores_ready()` stops if a store is empty and warns if it holds older seed data. Before anything runs, `verify_target_available()` checks the chosen backend and prints a specific fix if it is down (container not running, Aurora cluster stopped, expired STS credentials, missing API key).
 
 ### Helper Modules (`helper/`)
-* **`llm.py`**: `ask_llm()` / `print_llm()` route the gate and synthesis to Gemini or Claude. The provider comes from the `provider` argument, then `LLM_PROVIDER`, then defaults to `gemini`. Same adapter idea as the vector-backend dispatchers.
+* **`llm.py`**: `call_llm()` routes the gate and synthesis to Gemini or Claude. The provider comes from the `provider` argument, then `LLM_PROVIDER`, then defaults to `gemini`. Same adapter idea as the vector-backend dispatchers.
 * **`claude_helper.py`**
-  - `ask_claude()` has the same contract as `ask_gemini()`: text, or a validated Pydantic object via `response_schema=` (uses `messages.parse`).
+  - `call_claude()` has the same contract as `call_gemini()`: text, or a validated Pydantic object via `response_schema=` (uses `messages.parse`).
   - Tries `claude-haiku-5-5`, then `claude-sonnet-5-5` on an error, a refusal, or truncated output.
   - `temperature` is accepted but ignored; `CLAUDE_EFFORT` (`low`…`max`, default `low`) controls thinking depth and cost.
   - Logs model, latency, tokens, effort and stop reason to the same `gemini_telemetry.log`.
 * **`gemini_helper.py`**
-  - `ask_gemini()` tries text models in order: `gemini-3.8-flash` → `gemini-3.5-flash` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`. Each call has a 15-second timeout. Set `GEMINI_MODEL` to pin one model with no fallback (the eval suite pins `gemini-3.5-flash-lite`); a pinned model retries itself on rate limits and server errors (waits of 2, 5, 10 and 20 seconds), since the free tier allows about 15 requests a minute.
-  - `text_to_vector()` uses `gemini-embedding-001` only (768 dimensions) and retries the same model on rate limits (429) and server errors, waiting 2, 5, 10 and 20 seconds. It never falls back to another embedding model, because vectors from different models can't be compared.
+  - `call_gemini()` tries text models in order: `gemini-3.8-flash` → `gemini-3.5-flash` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite`. Each call has a 15-second timeout. Set `GEMINI_MODEL` to pin one model with no fallback (the eval suite pins `gemini-3.5-flash-lite`); a pinned model retries itself on rate limits and server errors (waits of 2, 5, 10 and 20 seconds), since the free tier allows about 15 requests a minute.
+  - `embed_text()` uses `gemini-embedding-001` only (768 dimensions) and retries the same model on rate limits (429) and server errors, waiting 2, 5, 10 and 20 seconds. It never falls back to another embedding model, because vectors from different models can't be compared.
   - Embeddings are cached on disk in `.cache/embeddings.sqlite3` (gitignored), keyed by model, dimensions, task type and text. Repeat eval runs and re-seeding make no embedding API calls; the Gemini free tier allows 1,000 embedding requests per day. Set `EMBEDDING_CACHE=off` to disable.
   - Pass `response_schema=` to get validated Pydantic output.
   - Model, latency and token counts are logged to `gemini_telemetry.log`.
 * **`vector_database_helper_gemini.py`**
-  - `get_pg_connection()` connects to Docker or Aurora. Aurora uses a password fetched from Secrets Manager (and cached) plus verify-full TLS.
-  - `init_vector_table()` runs `CREATE EXTENSION vector` and builds an HNSW (`vector_cosine_ops`, `m=16`, `ef_construction=64`) index and a GIN `to_tsvector('simple', …)` index.
-  - Also provides `store_vector_object()`, `get_vector_object()`, and `search_vector_objects()` with four modes:
+  - `build_pg_connection()` connects to Docker or Aurora. Aurora uses a password fetched from Secrets Manager (and cached) plus verify-full TLS.
+  - `create_vector_table()` runs `CREATE EXTENSION vector` and builds an HNSW (`vector_cosine_ops`, `m=16`, `ef_construction=64`) index and a GIN `to_tsvector('simple', …)` index.
+  - Also provides `store_pg_record()`, `query_pg_record()`, and `query_pg_vectors()` with four modes:
     - `dense`: cosine similarity with `<=>`.
     - `sparse`: keyword ranking with `ts_rank_cd`.
     - `hybrid`: a weighted blend of the two, controlled by `alpha`.
     - `hybrid_rerank`: hybrid candidates reranked by Gemini (always Gemini, regardless of `--llm-provider`).
 * **`pinecone_vectordb_helper.py`**
-  - The four adapter functions: `init_pinecone_store`, `get_pinecone_namespace_count`, `store_pinecone_object`, `search_pinecone_objects`.
+  - The four adapter functions: `create_pinecone_store`, `query_pinecone_count`, `store_pinecone_record`, `query_pinecone`.
   - Index lifecycle: create, describe, configure and drop.
   - Records: batch upsert, fetch, metadata update, delete, and namespace drop.
   - Record IDs are deterministic: the `jira_ref` or `standard_id` value.
@@ -236,11 +236,8 @@ dbre-incident-agent/
 ├── vectordb_rag_troubleshooting.py   # Multi-table guardrailed RAG agent + backend dispatchers (--db-target)
 ├── seed.py                           # Non-interactive seeding per backend (--reset, --check)
 ├── seed_data.py                      # 22 Jira-style tickets + 8 Confluence-style playbooks, and their fingerprint
-├── pinecone_operations_demo.py       # 7-step Pinecone CRUD lifecycle demo on a temporary sandbox index
-├── vectordb_semantic_search.py       # pgvector seeding + interactive semantic error lookup
-├── two_step_workflows.py             # Multi-step prompt chaining with Pydantic schemas
 ├── helper/
-│   ├── llm.py                           # Provider dispatcher: ask_llm / print_llm (gemini | claude)
+│   ├── llm.py                           # Provider dispatcher: call_llm (gemini | claude)
 │   ├── gemini_helper.py                 # Gemini LLM + embedding client with fallback & telemetry
 │   ├── claude_helper.py                 # Claude LLM client (Haiku → Sonnet fallback, structured output)
 │   ├── reranker_helper.py               # Optional bge cross-encoder reranker for Jira candidates
@@ -302,9 +299,6 @@ python vectordb_rag_troubleshooting.py --db-target docker --reranker off        
 
 ### 3. Other Workflows
 ```bash
-python pinecone_operations_demo.py  # Pinecone lifecycle demo (creates & drops dbre-demo-sandbox)
-python vectordb_semantic_search.py  # Semantic search on local pgvector
-python two_step_workflows.py        # Prompt-chaining workflows
 RUN_EVALS=1 pytest -s               # Gate eval (add LLM_PROVIDER=claude or EVAL_DB_TARGET=pinecone)
 
 tail -f gemini_telemetry.log        # LLM/embedding telemetry (kept off stdout)
@@ -383,7 +377,7 @@ terraform output   # writer_endpoint → AURORA_DB_HOST, master_secret_arn → A
 aws rds stop-db-cluster  --db-cluster-identifier fde-pgvector-dev
 aws rds start-db-cluster --db-cluster-identifier fde-pgvector-dev
 ```
-On first connect, `init_vector_table()` creates the `vector` extension and the indexes.
+On first connect, `create_vector_table()` creates the `vector` extension and the indexes.
 
 ### DBRE Toolbox Image (`docker/dbre-toolbox/`)
 A `python:3.12-slim-bookworm` image containing:

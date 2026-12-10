@@ -15,9 +15,9 @@ The same gate, same prompt, same Pydantic schema (`RelevanceCheck`), same retrie
 
 | | Hand-built (default) | LangChain (`GATE_IMPL=langchain`) |
 |---|---|---|
-| Call | `ask_llm(..., response_schema=RelevanceCheck)` → `helper/claude_helper.py` (Anthropic SDK structured parsing) | `init_chat_model("anthropic:claude-haiku-5-5").with_structured_output(RelevanceCheck).invoke(...)` |
+| Call | `call_llm(..., response_schema=RelevanceCheck)` → `helper/claude_helper.py` (Anthropic SDK structured parsing) | `init_chat_model("anthropic:claude-haiku-5-5").with_structured_output(RelevanceCheck).invoke(...)` |
 | Model | Claude Haiku 5.5, falls back to Sonnet 5.5 on errors or refusals | Claude Haiku 5.5 only, no fallback |
-| Code | own helper with fallback and refusal handling | 4 lines (`check_relevance_gate_lc` in `vectordb_rag_troubleshooting.py`) |
+| Code | own helper with fallback and refusal handling | 4 lines (`check_relevance_langchain` in `vectordb_rag_troubleshooting.py`) |
 | Tracing | none unless wrapped (`@traceable` / `wrap_anthropic`) | automatic: 61 runs in LangSmith (`dbre-incident-agent-development`), ~3,100 tokens and ~0.9 s per gate call |
 
 Run with `RUN_EVALS=1 LLM_PROVIDER=claude pytest -s`, then the same with `GATE_IMPL=langchain`. Query embeddings came from the embedding cache (identical inputs for both runs). Raw results: `evals/results/comparisons/2026-12-09-gate-hand-built-claude.json` and `…-langchain-claude.json` (the file name tells them apart; from now on the eval also writes a `gate_impl` field and LangChain runs get their own results file).

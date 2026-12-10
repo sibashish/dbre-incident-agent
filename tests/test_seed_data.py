@@ -5,7 +5,7 @@ import hashlib
 import json
 
 import seed_data
-from vectordb_rag_troubleshooting import ENGINE_PATTERNS, ticket_engine_families
+from vectordb_rag_troubleshooting import ENGINE_PATTERNS, detect_ticket_engines
 
 
 def test_ids_are_unique_and_match_metadata():
@@ -38,11 +38,11 @@ def test_playbook_engines_are_known_families():
 
 
 def test_ticket_engines_parse_to_families():
-    assert ticket_engine_families("RDS MySQL 5.7 to 8.0") == {"mysql"}
-    assert ticket_engine_families("Aurora PostgreSQL 13 to 16") == {"postgres"}
-    assert ticket_engine_families("Aurora PostgreSQL/MySQL") == {"mysql", "postgres"}
-    assert ticket_engine_families("MongoDB 7.0") == {"mongodb"}
-    assert ticket_engine_families("Multi-Engine") == set()
+    assert detect_ticket_engines("RDS MySQL 5.7 to 8.0") == {"mysql"}
+    assert detect_ticket_engines("Aurora PostgreSQL 13 to 16") == {"postgres"}
+    assert detect_ticket_engines("Aurora PostgreSQL/MySQL") == {"mysql", "postgres"}
+    assert detect_ticket_engines("MongoDB 7.0") == {"mongodb"}
+    assert detect_ticket_engines("Multi-Engine") == set()
 
 
 def test_fingerprint_changes_with_the_data():

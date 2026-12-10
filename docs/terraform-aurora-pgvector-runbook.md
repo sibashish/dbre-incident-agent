@@ -710,8 +710,8 @@ pip install boto3
 
 ---
 
-#### Step 5: Add `get_pg_connection()` to `helper/vector_database_helper_gemini.py`
-Open **`helper/vector_database_helper_gemini.py`** (located at `/Users/sibashish/projects/ai-agentic-workflows/helper/vector_database_helper_gemini.py`) and add `get_aurora_password()` and `get_pg_connection(db_target="docker")`:
+#### Step 5: Add `build_pg_connection()` to `helper/vector_database_helper_gemini.py`
+Open **`helper/vector_database_helper_gemini.py`** (located at `/Users/sibashish/projects/ai-agentic-workflows/helper/vector_database_helper_gemini.py`) and add `fetch_aurora_password()` and `build_pg_connection(db_target="docker")`:
 
 ```python
 import json
@@ -719,16 +719,16 @@ import os
 import boto3
 import psycopg
 
-def get_aurora_password(secret_arn: str, region: str = "us-east-1") -> str:
+def fetch_aurora_password(secret_arn: str, region: str = "us-east-1") -> str:
     """Fetch the auto-generated Aurora master password from AWS Secrets Manager."""
     client = boto3.client("secretsmanager", region_name=region)
     response = client.get_secret_value(SecretId=secret_arn)
     return json.loads(response["SecretString"])["password"]
 
-def get_pg_connection(db_target: str = "docker"):
+def build_pg_connection(db_target: str = "docker"):
     """Return a psycopg connection to local Docker pgvector or AWS Aurora (verify-full TLS)."""
     if db_target == "aurora":
-        aurora_password = get_aurora_password(
+        aurora_password = fetch_aurora_password(
             secret_arn=os.environ["AURORA_SECRET_ARN"],
             region=os.getenv("AWS_REGION", "us-east-1"),
         )
@@ -764,7 +764,7 @@ def get_pg_connection(db_target: str = "docker"):
        help="Target PostgreSQL backend: local 'docker' (default) or AWS 'aurora'.",
    )
    ```
-2. Pass `db_target=args.db_target` into `get_pg_connection(db_target=args.db_target)`.
+2. Pass `db_target=args.db_target` into `build_pg_connection(db_target=args.db_target)`.
 3. Run your RAG ingestion and troubleshooting query against AWS Aurora:
    ```bash
    python3 vectordb_rag_troubleshooting.py --db-target aurora

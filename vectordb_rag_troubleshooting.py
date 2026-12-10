@@ -4,21 +4,21 @@ from datetime import date
 
 from pydantic import BaseModel
 from langchain.chat_models import init_chat_model
-from helper.claude_helper import ask_claude_web_search
-from helper.llm import ask_llm, resolve_provider
-from helper.reranker_helper import RERANK_FETCH_K, rerank_hits, reranker_enabled, reranker_installed
+from helper.claude_helper import call_claude_web_search
+from helper.llm import call_llm, select_llm_provider
+from helper.reranker_helper import RERANK_FETCH_K, rerank_with_cross_encoder, is_reranker_enabled, is_reranker_installed
 from helper.pinecone_vectordb_helper import (
-    get_pinecone_namespace_count,
-    init_pinecone_store,
+    query_pinecone_count,
+    create_pinecone_store,
     list_pinecone_indexes,
-    search_pinecone_objects,
-    store_pinecone_object,
+    query_pinecone,
+    store_pinecone_record,
 )
 from helper.vector_database_helper_gemini import (
-    get_pg_connection,
-    init_vector_table,
-    search_vector_objects,
-    store_vector_object,
+    build_pg_connection,
+    create_vector_table,
+    query_pg_vectors,
+    store_pg_record,
 )
 
 # A record not updated for this long gets a staleness warning in Section 1 (about two years)
@@ -70,17 +70,17 @@ class RelevanceCheck(BaseModel):
     relevant_jira_ids: list[str]
 
 
-def init_store(table_name: str, vectordb_type: str, dimensions: int = 768) -> None:
+def create_store(table_name: str, vectordb_type: str, dimensions: int = 768) -> None:
     if vectordb_type == "pinecone":
-        init_pinecone_store(table_name=table_name, dimensions=dimensions)
+        create_pinecone_store(table_name=table_name, dimensions=dimensions)
     else:
-        init_vector_table(table_name=table_name, dimensions=dimensions, db_target=vectordb_type)
+        create_vector_table(table_name=table_name, dimensions=dimensions, db_target=vectordb_type)
 
 
-def get_store_count(table_name: str, vectordb_type: str) -> int:
+def query_store_count(table_name: str, vectordb_type: str) -> int:
     if vectordb_type == "pinecone":
-        return get_pinecone_namespace_count(table_name=table_name)
-    with get_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
+        return query_pinecone_count(table_name=table_name)
+    with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass(%s);", (table_name,))
             reg = cur.fetchone()
@@ -100,12 +100,12 @@ def store_record(
     vectordb_type: str,
 ) -> None:
     if vectordb_type == "pinecone":
-        store_pinecone_object(title, content, category, metadata, table_name=table_name)
+        store_pinecone_record(title, content, category, metadata, table_name=table_name)
     else:
-        store_vector_object(title, content, category, metadata, table_name=table_name, db_target=vectordb_type)
+        store_pg_record(title, content, category, metadata, table_name=table_name, db_target=vectordb_type)
 
 
-def search_records(
+def query_vector_db(
     query_text: str,
     search_type: str,
     top_k: int,
@@ -114,22 +114,22 @@ def search_records(
 ) -> list[dict]:
     if vectordb_type == "pinecone":
         effective_mode = "dense" if search_type in ("dense", "sparse", "hybrid") else search_type
-        return search_pinecone_objects(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
-    return search_vector_objects(
+        return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
+    return query_pg_vectors(
         query_text, search_type=search_type, top_k=top_k, table_name=table_name, db_target=vectordb_type
     )
 
 
-def web_search_enabled() -> bool:
+def is_web_search_enabled() -> bool:
     return os.getenv("WEB_SEARCH", "off").lower() == "on"
 
 
-def web_search_domains() -> list[str]:
+def load_web_search_domains() -> list[str]:
     custom = os.getenv("WEB_SEARCH_DOMAINS", "")
     return [d.strip() for d in custom.split(",") if d.strip()] or list(DEFAULT_WEB_SEARCH_DOMAINS)
 
 
-def redact(text: str) -> tuple[str, int]:
+def redact_secrets(text: str) -> tuple[str, int]:
     """Removes hostnames, IPs, emails, account IDs, ARNs, keys and password values. Returns (text, count)."""
     total = 0
     for pattern, replacement in REDACTIONS:
@@ -138,7 +138,7 @@ def redact(text: str) -> tuple[str, int]:
     return text, total
 
 
-def engine_filter_enabled() -> bool:
+def is_engine_filter_enabled() -> bool:
     return os.getenv("ENGINE_FILTER", "on").lower() != "off"
 
 
@@ -148,16 +148,16 @@ def detect_engine_family(query: str) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
-def ticket_engine_families(engine: str | None) -> set[str]:
+def detect_ticket_engines(engine: str | None) -> set[str]:
     """Families a ticket's `engine` metadata covers. Empty means multi-engine (applies to any query)."""
     return {family for family, pattern in ENGINE_PATTERNS.items() if re.search(pattern, engine or "", re.IGNORECASE)}
 
 
-def record_engine_families(metadata: dict) -> set[str]:
+def detect_record_engines(metadata: dict) -> set[str]:
     """Families a record applies to: a playbook's `engines` list, else a ticket's `engine` text. Empty means any."""
     if "engines" in metadata:
         return set(metadata["engines"])
-    return ticket_engine_families(metadata.get("engine"))
+    return detect_ticket_engines(metadata.get("engine"))
 
 
 def filter_by_engine(hits: list[dict], family: str | None) -> list[dict]:
@@ -165,13 +165,13 @@ def filter_by_engine(hits: list[dict], family: str | None) -> list[dict]:
         return hits
     kept = []
     for hit in hits:
-        families = record_engine_families(hit["metadata"])
+        families = detect_record_engines(hit["metadata"])
         if not families or family in families:
             kept.append(hit)
     return kept
 
 
-def ensure_tables_ready(vectordb_type: str = "docker") -> None:
+def verify_stores_ready(vectordb_type: str = "docker") -> None:
     """Stops when a store is empty and warns when it holds older seed data. Seeding is seed.py's job."""
     import sys
 
@@ -189,7 +189,7 @@ def ensure_tables_ready(vectordb_type: str = "docker") -> None:
     print()
 
 
-def retrieve_and_gate(
+def run_retrieval_and_gate(
     symptom: str, vectordb_type: str = "docker", llm_provider: str | None = None
 ) -> tuple[list[dict], list[dict], RelevanceCheck]:
     """Retrieves runbook + standard candidates and runs the RelevanceCheck gate (no printing).
@@ -204,11 +204,11 @@ def retrieve_and_gate(
     When the symptom names one database engine, tickets and playbooks for other engines are dropped
     first (ENGINE_FILTER=off disables this). Only playbooks with an `engines` list are engine-specific.
     """
-    rerank = reranker_enabled()
-    engine = detect_engine_family(symptom) if engine_filter_enabled() else None
+    rerank = is_reranker_enabled()
+    engine = detect_engine_family(symptom) if is_engine_filter_enabled() else None
     fetch_k = RERANK_FETCH_K if rerank else 3
 
-    runbook_hits = search_records(
+    runbook_hits = query_vector_db(
         query_text=symptom,
         search_type="hybrid",
         # Over-fetch when filtering, so dropping wrong-engine tickets still leaves fetch_k candidates
@@ -219,7 +219,7 @@ def retrieve_and_gate(
     if engine:
         runbook_hits = filter_by_engine(runbook_hits, engine)[:fetch_k]
 
-    standard_hits = search_records(
+    standard_hits = query_vector_db(
         query_text=symptom,
         search_type="dense",
         top_k=9 if engine else 3,
@@ -230,43 +230,14 @@ def retrieve_and_gate(
         standard_hits = filter_by_engine(standard_hits, engine)[:3]
 
     if rerank:
-        runbook_hits = rerank_hits(symptom, runbook_hits, top_k=3)
-    candidate_standards_text = "\n".join(
-        f"[{hit['metadata'].get('standard_id', 'N/A')}] {hit['category']} - {hit['content']}" for hit in standard_hits
-    )
-
-    candidate_lines = []
-    for item in runbook_hits:
-        item_meta = item["metadata"]
-        jira_id = item_meta.get("jira_ref", "N/A")
-        candidate_lines.append(f"Jira ID: {jira_id}\nTitle: {item['title']}\nContent: {item['content']}")
-
-    candidate_jiras_text = "\n\n".join(candidate_lines)
-
-    gate_prompt = (
-        f"User Query: {symptom}\n\n"
-        f"Candidate Domain Standards (closest first):\n{candidate_standards_text}\n\n"
-        f"Candidate Jira Runbooks:\n{candidate_jiras_text}\n\n"
-        "Instructions:\n"
-        "1. Decide is_valid_db_issue from the User Query alone, before looking at the candidates. Set it True if the query describes a technical problem with any database or data store, or with the infrastructure, network, platform or software around it, even when none of the candidates below match it. Set it False only for requests that are not about technology at all (e.g., weather, sports, cooking, general trivia).\n"
-        "2. If is_valid_db_issue=True, return the standard_id of the ONE candidate standard whose own text explicitly lists the symptom's category (for example lock waits, replica lag, certificate/TLS or authentication failures), even if it is not specific to this exact error. Judge by the categories each standard names, not by general relatedness: most database problems loosely relate to performance or connectivity. A standard whose steps are commands for specific database engines applies only when the symptom is about one of those engines; standards with engine-independent steps (for example network, backup or security procedures) can apply to any technology. If no candidate qualifies, return None.\n"
-        "3. Return ONLY the Jira IDs from the candidates above that genuinely solve the specific database engine and symptom."
-    )
-
-   
-    system_instruction = "You are a strict technical triage gatekeeper. Reject off-topic queries and loosely related matches."
+        runbook_hits = rerank_with_cross_encoder(symptom, runbook_hits, top_k=3)
+    gate_prompt = build_gate_prompt(symptom=symptom, runbook_hits=runbook_hits, standard_hits=standard_hits)
     if os.getenv("GATE_IMPL", "hand") == "langchain":   # comparison only; the hand-built gate stays the default
-        gate = check_relevance_gate_lc(gate_prompt, system_instruction,
-                                       model_name=os.getenv("GATE_LC_MODEL", "anthropic:claude-haiku-5-5"))
+        gate = check_relevance_langchain(gate_prompt, GATE_SYSTEM_INSTRUCTION,
+                                         model_name=os.getenv("GATE_LC_MODEL", "anthropic:claude-haiku-5-5"))
     else:
-        gate = ask_llm(
-            prompt=gate_prompt,
-            system_instruction=system_instruction,
-            temperature=0.0,
-            response_schema=RelevanceCheck,
-            provider=llm_provider,
-        )
-    
+        gate = check_relevance_hand_built(gate_prompt, GATE_SYSTEM_INSTRUCTION, llm_provider=llm_provider)
+
     return runbook_hits, standard_hits, gate
 
 
@@ -275,7 +246,7 @@ def _meta_parts(meta: dict, keys: tuple[str, ...]) -> str:
     return " | ".join(f"{k}: {meta[k]}" for k in keys if meta.get(k) not in (None, ""))
 
 
-def staleness_warnings(meta: dict, today: date | None = None) -> list[str]:
+def detect_stale_records(meta: dict, today: date | None = None) -> list[str]:
     """Flags records the reader should double-check: tickets still open and records not updated for years."""
     today = today or date.today()
     warnings = []
@@ -298,7 +269,7 @@ def _stored_text(content: str) -> list[str]:
     return [f"  > {line}" for line in content.splitlines()]
 
 
-def format_internal_references(
+def compose_internal_references(
     matched_standard: dict | None,
     verified_jiras: list[dict],
     today: date | None = None,
@@ -321,7 +292,7 @@ def format_internal_references(
         details = _meta_parts(meta, ("owner", "status", "last_updated"))
         if details:
             lines.append(f"  {details}")
-        lines.extend(f"  WARNING: {w}" for w in staleness_warnings(meta, today))
+        lines.extend(f"  WARNING: {w}" for w in detect_stale_records(meta, today))
         lines.extend(_stored_text(matched_standard["content"]))
         for key, label in (("pre_implementation", "Pre-implementation"), ("post_implementation", "Post-implementation"), ("escalation", "Escalation")):
             if meta.get(key):
@@ -338,7 +309,7 @@ def format_internal_references(
                 lines.append(f"  {details}")
             if meta.get("jira_url"):
                 lines.append(f"  Link: {meta['jira_url']}")
-            lines.extend(f"  WARNING: {w}" for w in staleness_warnings(meta, today))
+            lines.extend(f"  WARNING: {w}" for w in detect_stale_records(meta, today))
             lines.extend(_stored_text(item["content"]))
             if meta.get("comments"):
                 lines.append("  Comments:")
@@ -347,12 +318,54 @@ def format_internal_references(
         lines.append("\nNo matching ticket.")
     return "\n".join(lines)
 
-def check_relevance_gate_lc(gate_prompt: str, system_instruction: str, *,
-                            model_name: str = "anthropic:claude-haiku-5-5") -> RelevanceCheck:
+GATE_SYSTEM_INSTRUCTION = "You are a strict technical triage gatekeeper. Reject off-topic queries and loosely related matches."
+
+
+def build_gate_prompt(symptom: str, runbook_hits: list[dict], standard_hits: list[dict]) -> str:
+    """The RelevanceCheck prompt: the symptom, the candidate playbooks and the candidate tickets."""
+    candidate_standards_text = "\n".join(
+        f"[{hit['metadata'].get('standard_id', 'N/A')}] {hit['category']} - {hit['content']}" for hit in standard_hits
+    )
+
+    candidate_lines = []
+    for item in runbook_hits:
+        item_meta = item["metadata"]
+        jira_id = item_meta.get("jira_ref", "N/A")
+        candidate_lines.append(f"Jira ID: {jira_id}\nTitle: {item['title']}\nContent: {item['content']}")
+
+    candidate_jiras_text = "\n\n".join(candidate_lines)
+
+    gate_prompt = (
+        f"User Query: {symptom}\n\n"
+        f"Candidate Domain Standards (closest first):\n{candidate_standards_text}\n\n"
+        f"Candidate Jira Runbooks:\n{candidate_jiras_text}\n\n"
+        "Instructions:\n"
+        "1. Decide is_valid_db_issue from the User Query alone, before looking at the candidates. Set it True if the query describes a technical problem with any database or data store, or with the infrastructure, network, platform or software around it, even when none of the candidates below match it. Set it False only for requests that are not about technology at all (e.g., weather, sports, cooking, general trivia).\n"
+        "2. If is_valid_db_issue=True, return the standard_id of the ONE candidate standard whose own text explicitly lists the symptom's category (for example lock waits, replica lag, certificate/TLS or authentication failures), even if it is not specific to this exact error. Judge by the categories each standard names, not by general relatedness: most database problems loosely relate to performance or connectivity. A standard whose steps are commands for specific database engines applies only when the symptom is about one of those engines; standards with engine-independent steps (for example network, backup or security procedures) can apply to any technology. If no candidate qualifies, return None.\n"
+        "3. Return ONLY the Jira IDs from the candidates above that genuinely solve the specific database engine and symptom."
+    )
+    return gate_prompt
+
+
+def check_relevance_hand_built(gate_prompt: str, system_instruction: str, *,
+                               llm_provider: str | None = None) -> RelevanceCheck:
+    """The RelevanceCheck gate through our own provider helpers (the default)."""
+    return call_llm(
+        prompt=gate_prompt,
+        system_instruction=system_instruction,
+        temperature=0.0,
+        response_schema=RelevanceCheck,
+        provider=llm_provider,
+    )
+
+
+def check_relevance_langchain(gate_prompt: str, system_instruction: str, *,
+                              model_name: str = "anthropic:claude-haiku-5-5") -> RelevanceCheck:
     """The same gate through LangChain structured output, for the hand-built vs LangChain comparison."""
     model = init_chat_model(model_name)
     gate_model = model.with_structured_output(RelevanceCheck)      # the Pydantic class becomes the output schema
     return gate_model.invoke([("system", system_instruction), ("human", gate_prompt)])
+
 
 GUIDANCE_SYSTEM_INSTRUCTION = (
     "You are a Senior Database Reliability Engineer giving general guidance from your own knowledge. "
@@ -369,7 +382,7 @@ WEB_GUIDANCE_RULES = (
 )
 
 
-def format_web_sources(sources: list[dict], errors: list[str], redactions: int) -> str:
+def compose_web_sources(sources: list[dict], errors: list[str], redactions: int) -> str:
     lines = ["\nWeb sources cited (allowlisted sites):"]
     lines += [f"  - {s['title']}: {s['url']}" for s in sources] or ["  - none cited"]
     if errors:
@@ -431,8 +444,8 @@ def build_summary_prompt(references: list[str]) -> str:
 class IncidentSession:
     """One incident: the pinned internal references plus a conversation with the LLM.
 
-    `handle()` takes one line of user input and returns (action, output), where action is
-    "continue", "new" or "exit". It never calls input(), so it can be tested with a fake `ask`.
+    `route_input()` takes one line of user input and returns (action, output), where action is
+    "continue", "new" or "exit". It never calls input(), so it can be tested with a fake `llm_call`.
     """
 
     def __init__(
@@ -443,9 +456,9 @@ class IncidentSession:
         engine: str | None,
         vectordb_type: str = "docker",
         llm_provider: str | None = None,
-        ask=None,
+        llm_call=None,
         search=None,
-        web_ask=None,
+        web_search_call=None,
         use_web_search: bool = False,
     ):
         self.symptom = symptom
@@ -454,24 +467,24 @@ class IncidentSession:
         self.engine = engine
         self.vectordb_type = vectordb_type
         self.llm_provider = llm_provider
-        self.ask = ask or ask_llm
-        self.search = search or retrieve_and_gate
-        self.web_ask = web_ask or ask_claude_web_search
+        self.llm_call = llm_call or call_llm
+        self.search = search or run_retrieval_and_gate
+        self.web_search_call = web_search_call or call_claude_web_search
         self.use_web_search = use_web_search
         self.history: list[dict] = []
 
-    def start(self) -> str:
+    def generate_first_guidance(self) -> str:
         """Section 2: the first AI answer, from the symptom only (plus allowlisted web search if enabled)."""
         if not self.use_web_search:
-            return self._chat(build_guidance_prompt(self.symptom))
-        safe_symptom, redactions = redact(self.symptom)
+            return self._call_llm(build_guidance_prompt(self.symptom))
+        safe_symptom, redactions = redact_secrets(self.symptom)
         prompt = build_guidance_prompt(safe_symptom)
-        result = self.web_ask(
+        result = self.web_search_call(
             prompt=prompt,
             system_instruction=GUIDANCE_SYSTEM_INSTRUCTION + " " + WEB_GUIDANCE_RULES,
-            allowed_domains=web_search_domains(),
+            allowed_domains=load_web_search_domains(),
         )
-        answer = result["text"] + "\n" + format_web_sources(result["sources"], result["errors"], redactions)
+        answer = result["text"] + "\n" + compose_web_sources(result["sources"], result["errors"], redactions)
         # Follow-ups stay plain: the history keeps the answer text (with its source list), not the search blocks
         self.history += [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
         return answer
@@ -481,8 +494,8 @@ class IncidentSession:
             return self.history
         return self.history[:2] + self.history[-(MAX_HISTORY_MESSAGES - 2):]
 
-    def _chat(self, message: str) -> str:
-        reply = self.ask(
+    def _call_llm(self, message: str) -> str:
+        reply = self.llm_call(
             prompt=message,
             history=self._trimmed_history(),
             system_instruction=GUIDANCE_SYSTEM_INSTRUCTION,
@@ -503,17 +516,17 @@ class IncidentSession:
                 return record
         return None
 
-    def sources(self) -> str:
-        return format_internal_references(self.matched_standard, self.verified_jiras, engine=self.engine)
+    def compose_sources(self) -> str:
+        return compose_internal_references(self.matched_standard, self.verified_jiras, engine=self.engine)
 
-    def handle(self, line: str) -> tuple[str, str | None]:
+    def route_input(self, line: str) -> tuple[str, str | None]:
         text = line.strip()
         if not text:
             return "continue", None
         if text.lower() in ("exit", "quit", "q"):
             return "exit", None
         if not text.startswith("/"):
-            return "continue", self._chat(text)
+            return "continue", self._call_llm(text)
 
         command, _, arg = text.partition(" ")
         command, arg = command.lower(), arg.strip()
@@ -522,35 +535,46 @@ class IncidentSession:
         if command == "/help":
             return "continue", SESSION_HELP
         if command == "/sources":
-            return "continue", self.sources()
+            return "continue", self.compose_sources()
         if command == "/search":
-            if not arg:
-                return "continue", "Usage: /search <text>"
-            runbook_hits, standard_hits, gate = self.search(arg, vectordb_type=self.vectordb_type, llm_provider=self.llm_provider)
-            if not gate.is_valid_db_issue:
-                return "continue", "That search looks off-topic, so the references were not changed."
-            self.matched_standard = next(
-                (h for h in standard_hits if h["metadata"].get("standard_id") == gate.relevant_standard_id), None
-            )
-            allowed = set(gate.relevant_jira_ids)
-            self.verified_jiras = [h for h in runbook_hits if h["metadata"].get("jira_ref") in allowed]
-            self.engine = detect_engine_family(arg) if engine_filter_enabled() else None
-            return "continue", f"References updated for: {arg}\n\n" + self.sources()
+            return "continue", self.run_search_command(arg)
         if command == "/compare":
-            record = self._find(arg) if arg else None
-            if record is None:
-                ids = ", ".join(
-                    r["metadata"].get("jira_ref") or r["metadata"].get("standard_id") for r in self._records()
-                ) or "none"
-                return "continue", f"'{arg}' is not one of this incident's references ({ids}). Use /sources to see them."
-            return "continue", self._chat(build_compare_prompt(record))
+            return "continue", self.generate_comparison(arg)
         if command == "/summary":
-            refs = [
-                f"{r['metadata'].get('jira_ref') or r['metadata'].get('standard_id')}: {r['title']}" for r in self._records()
-            ]
-            return "continue", self._chat(build_summary_prompt(refs))
+            return "continue", self.generate_incident_summary()
         return "continue", f"Unknown command {command}.\n" + SESSION_HELP
 
+    def run_search_command(self, arg: str) -> str:
+        """/search: a new retrieval and gate that replaces this incident's references."""
+        if not arg:
+            return "Usage: /search <text>"
+        runbook_hits, standard_hits, gate = self.search(arg, vectordb_type=self.vectordb_type, llm_provider=self.llm_provider)
+        if not gate.is_valid_db_issue:
+            return "That search looks off-topic, so the references were not changed."
+        self.matched_standard = next(
+            (h for h in standard_hits if h["metadata"].get("standard_id") == gate.relevant_standard_id), None
+        )
+        allowed = set(gate.relevant_jira_ids)
+        self.verified_jiras = [h for h in runbook_hits if h["metadata"].get("jira_ref") in allowed]
+        self.engine = detect_engine_family(arg) if is_engine_filter_enabled() else None
+        return f"References updated for: {arg}\n\n" + self.compose_sources()
+
+    def generate_comparison(self, record_id: str) -> str:
+        """/compare <ID>: the LLM compares one internal record with its earlier advice."""
+        record = self._find(record_id) if record_id else None
+        if record is None:
+            ids = ", ".join(
+                r["metadata"].get("jira_ref") or r["metadata"].get("standard_id") for r in self._records()
+            ) or "none"
+            return f"'{record_id}' is not one of this incident's references ({ids}). Use /sources to see them."
+        return self._call_llm(build_compare_prompt(record))
+
+    def generate_incident_summary(self) -> str:
+        """/summary: the LLM summarises the incident so far."""
+        refs = [
+            f"{r['metadata'].get('jira_ref') or r['metadata'].get('standard_id')}: {r['title']}" for r in self._records()
+        ]
+        return self._call_llm(build_summary_prompt(refs))
 
 def run_session(session: IncidentSession) -> str:
     """Reads follow-up lines until /new or exit. Returns "new" or "exit"."""
@@ -559,15 +583,15 @@ def run_session(session: IncidentSession) -> str:
             line = input("\n[follow-up] > ")
         except EOFError:
             return "exit"
-        action, output = session.handle(line)
+        action, output = session.route_input(line)
         if output:
             print("\n" + output)
         if action in ("new", "exit"):
             return action
 
 
-def run_multi_table_rag(vectordb_type: str = "docker", llm_provider: str | None = None) -> None:
-    llm_provider = resolve_provider(llm_provider)
+def run_query(vectordb_type: str = "docker", llm_provider: str | None = None) -> None:
+    llm_provider = select_llm_provider(llm_provider)
     print(f"--- Multi-Table Adaptive RAG Troubleshooting Assistant [{vectordb_type.upper()} | {llm_provider.upper()}] (Type exit to quit) ---")
 
     while True:
@@ -579,7 +603,7 @@ def run_multi_table_rag(vectordb_type: str = "docker", llm_provider: str | None 
             print("Exiting RAG troubleshooting assistant.")
             break
 
-        runbook_hits, standard_hits, gate = retrieve_and_gate(symptom, vectordb_type=vectordb_type, llm_provider=llm_provider)
+        runbook_hits, standard_hits, gate = run_retrieval_and_gate(symptom, vectordb_type=vectordb_type, llm_provider=llm_provider)
         # Only a standard the gate picked from the retrieved candidates is used
         matched_standard = next(
             (hit for hit in standard_hits if hit["metadata"].get("standard_id") == gate.relevant_standard_id), None
@@ -593,9 +617,9 @@ def run_multi_table_rag(vectordb_type: str = "docker", llm_provider: str | None 
         allowed_ids = set(gate.relevant_jira_ids)
         verified_jiras = [item for item in runbook_hits if item["metadata"].get("jira_ref") in allowed_ids]
 
-        engine = detect_engine_family(symptom) if engine_filter_enabled() else None
-        print("\n" + format_internal_references(matched_standard, verified_jiras, engine=engine))
-        use_web = web_search_enabled() and llm_provider == "claude"
+        engine = detect_engine_family(symptom) if is_engine_filter_enabled() else None
+        print("\n" + compose_internal_references(matched_standard, verified_jiras, engine=engine))
+        use_web = is_web_search_enabled() and llm_provider == "claude"
         source_label = "general model knowledge + allowlisted web sources" if use_web else "general model knowledge"
         print(f"\n=== SECTION 2: AI GUIDANCE ({source_label}, NOT verified against internal sources) ===\n")
         session = IncidentSession(
@@ -607,7 +631,7 @@ def run_multi_table_rag(vectordb_type: str = "docker", llm_provider: str | None 
             llm_provider=llm_provider,
             use_web_search=use_web,
         )
-        print(session.start())
+        print(session.generate_first_guidance())
 
         print("\n=== SECTION 3: CONVERSATION ===")
         print(SESSION_HELP)
@@ -641,7 +665,7 @@ def verify_target_available(vectordb_type: str) -> None:
             sys.exit(1)
 
     try:
-        with get_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
+        with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1;")
     except KeyError as missing_env:
@@ -682,7 +706,6 @@ def verify_target_available(vectordb_type: str) -> None:
 
 if __name__ == "__main__":
     import argparse
-    import os
 
     parser = argparse.ArgumentParser(
         prog="vectordb_rag_troubleshooting.py",
@@ -731,10 +754,10 @@ if __name__ == "__main__":
         print("Note: --web-search needs --llm-provider claude (Gemini search grounding has no domain allowlist). Continuing without it.")
 
     verify_target_available(args.db_target)
-    if args.reranker == "bge" and not reranker_installed():
+    if args.reranker == "bge" and not is_reranker_installed():
         print("Note: the reranker needs `pip install -r requirements-reranker.txt`. Continuing without it.")
-    reranker_state = "BGE" if reranker_enabled() else "OFF"
+    reranker_state = "BGE" if is_reranker_enabled() else "OFF"
     print(f"Active Vector DB Target: {args.db_target.upper()} | LLM Provider: {args.llm_provider.upper()} | Reranker: {reranker_state}")
 
-    ensure_tables_ready(vectordb_type=args.db_target)
-    run_multi_table_rag(vectordb_type=args.db_target, llm_provider=args.llm_provider)
+    verify_stores_ready(vectordb_type=args.db_target)
+    run_query(vectordb_type=args.db_target, llm_provider=args.llm_provider)
