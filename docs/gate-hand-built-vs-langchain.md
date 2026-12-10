@@ -2,6 +2,13 @@
 
 First comparison, 2026-12-09. Part of the "hand-built vs LangChain" comparison for this repo (lines of code, latency, traceability, test effort).
 
+## In plain words
+
+- **What the gate is**: after the assistant searches the database and finds a few candidate tickets and playbooks, the gate is the step where an LLM acts as a strict reviewer: is this really a database / tech problem (or off topic, like "best pizza in New York")? Which candidate Jira tickets genuinely match, dropping look-alikes? Which one playbook fits, if any? Its answer must come back in a fixed form, the Pydantic `RelevanceCheck` (`is_valid_db_issue`, `relevant_jira_ids`, `relevant_standard_id`). The search finds candidates; the gate decides what is shown.
+- **What was compared**: not "Pydantic vs LangChain". Both versions use the same Pydantic form, the same instructions, the same model (Claude Haiku) and the same search results. The only difference is who carries the question to the LLM and brings the filled-in form back: our own helper code (hand-built) or the LangChain library. Same exam paper and answer sheet, two different couriers.
+- **What a test case is**: one of 61 questions in `evals/triage_golden.json`, each with the correct outcome written in advance. For example `bench-q2`, "ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction": a valid DB issue, show DBRE-104, never show the look-alike DBRE-192, playbook STD-PERF-02; or `off-pizza`, "What is the best pizza recipe in New York?": not a DB issue, show nothing. For every case the eval runs the whole pipeline (search pgvector → rerank → gate) and compares the gate's form with the expected outcome; the scores add these up across all 61 cases.
+- **What was found**: both versions passed every threshold and behaved almost the same; the LangChain one missed one ticket in one borderline case that also changed in the hand-built run without any code change, so the difference is normal run-to-run variation. The real differences are practical: 4 lines of code and automatic LangSmith tracing with LangChain; a fallback and full control in the hand-built version.
+
 ## What was compared
 
 The same gate, same prompt, same Pydantic schema (`RelevanceCheck`), same retrieval, reranker and engine filter, same 61 golden cases (`evals/triage_golden.json`, 16 held out), same model family:
