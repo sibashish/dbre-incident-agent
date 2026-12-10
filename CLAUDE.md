@@ -22,6 +22,7 @@ RUN_EVALS=1 pytest -s                              # RelevanceCheck gate vs eval
 RUN_EVALS=1 EVAL_DB_TARGET=pinecone pytest -s      # same against another backend
 RUN_EVALS=1 pytest -s -k forbidden                 # one metric (the fixture still runs every case)
 RUN_EVALS=1 LLM_PROVIDER=claude pytest -s          # Claude as the gate LLM (needs ANTHROPIC_API_KEY)
+GATE_IMPL=langchain RUN_EVALS=1 LLM_PROVIDER=claude pytest -s   # same gate via LangChain structured output (comparison; writes latest-<target>-claude-langchain.json)
 ```
 
 Gemini runs are pinned to one model (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`, the model behind the committed Gemini baselines), so a rate limit is retried on that model (or fails the run) instead of silently switching models; the model is recorded as `llm_model` in the results. They assert aggregate thresholds (not per-case results) and write `evals/results/latest-<target>.json` (`latest-<target>-claude.json` when `LLM_PROVIDER=claude`; a `-norerank` suffix when `RERANKER=off` or the reranker isn't installed, compared against the default reranked baseline). The committed version of that file is the baseline; `evals/compare_baseline.py` prints the run against it at the end (or standalone: `python evals/compare_baseline.py <file> [--against <rev>]`). The scripts are interactive CLIs (they prompt with `input()`) and are run from the repo root, so `helper.*` imports resolve.

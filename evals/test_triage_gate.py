@@ -32,7 +32,10 @@ DB_TARGET = os.getenv("EVAL_DB_TARGET", "docker")
 LLM_PROVIDER = resolve_provider()
 BASE_RUN_NAME = DB_TARGET if LLM_PROVIDER == "gemini" else f"{DB_TARGET}-{LLM_PROVIDER}"
 # The reranker is on by default; runs without it get their own results file, compared with the default baseline
+GATE_IMPL = os.getenv("GATE_IMPL", "hand")   # "langchain" runs the LangChain structured-output gate (comparison only)
 RUN_NAME = BASE_RUN_NAME if reranker_enabled() else f"{BASE_RUN_NAME}-norerank"
+if GATE_IMPL != "hand":   # own results file, still compared against the hand-built baseline
+    RUN_NAME = f"{RUN_NAME}-{GATE_IMPL}"
 RERANKER = reranker_label()
 # Pin Gemini to one model so rate-limit fallbacks can't silently change what a run measures.
 # flash-lite is the model that answered the committed Gemini baselines; override with GEMINI_MODEL.
@@ -155,6 +158,7 @@ def eval_run() -> dict:
         "db_target": DB_TARGET,
         "llm_provider": LLM_PROVIDER,
         "llm_model": LLM_MODEL,
+        "gate_impl": GATE_IMPL,
         "reranker": RERANKER,
         "engine_filter": "on" if engine_filter_enabled() else "off",
         "seed_fingerprint": SEED_FINGERPRINT,

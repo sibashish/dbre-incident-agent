@@ -3,6 +3,7 @@ import re
 from datetime import date
 
 from pydantic import BaseModel
+from langchain.chat_models import init_chat_model
 from helper.claude_helper import ask_claude_web_search
 from helper.llm import ask_llm, resolve_provider
 from helper.reranker_helper import RERANK_FETCH_K, rerank_hits, reranker_enabled, reranker_installed
@@ -252,13 +253,20 @@ def retrieve_and_gate(
         "3. Return ONLY the Jira IDs from the candidates above that genuinely solve the specific database engine and symptom."
     )
 
-    gate: RelevanceCheck = ask_llm(
-        prompt=gate_prompt,
-        system_instruction="You are a strict technical triage gatekeeper. Reject off-topic queries and loosely related matches.",
-        temperature=0.0,
-        response_schema=RelevanceCheck,
-        provider=llm_provider,
-    )
+   
+    system_instruction = "You are a strict technical triage gatekeeper. Reject off-topic queries and loosely related matches."
+    if os.getenv("GATE_IMPL", "hand") == "langchain":   # comparison only; the hand-built gate stays the default
+        gate = check_relevance_gate_lc(gate_prompt, system_instruction,
+                                       model_name=os.getenv("GATE_LC_MODEL", "anthropic:claude-haiku-5-5"))
+    else:
+        gate = ask_llm(
+            prompt=gate_prompt,
+            system_instruction=system_instruction,
+            temperature=0.0,
+            response_schema=RelevanceCheck,
+            provider=llm_provider,
+        )
+    
     return runbook_hits, standard_hits, gate
 
 
@@ -339,6 +347,12 @@ def format_internal_references(
         lines.append("\nNo matching ticket.")
     return "\n".join(lines)
 
+def check_relevance_gate_lc(gate_prompt: str, system_instruction: str, *,
+                            model_name: str = "anthropic:claude-haiku-5-5") -> RelevanceCheck:
+    """The same gate through LangChain structured output, for the hand-built vs LangChain comparison."""
+    model = init_chat_model(model_name)
+    gate_model = model.with_structured_output(RelevanceCheck)      # the Pydantic class becomes the output schema
+    return gate_model.invoke([("system", system_instruction), ("human", gate_prompt)])
 
 GUIDANCE_SYSTEM_INSTRUCTION = (
     "You are a Senior Database Reliability Engineer giving general guidance from your own knowledge. "
