@@ -2,6 +2,9 @@
 import os
 from datetime import date
 
+from dotenv import load_dotenv
+
+load_dotenv()  # a real key from .env must win, or the evals that run after these tests would get the fake key
 os.environ.setdefault("GEMINI_API_KEY", "unused-in-unit-tests")  # the Gemini client is created at import time
 
 from vectordb_rag_troubleshooting import (  # noqa: E402

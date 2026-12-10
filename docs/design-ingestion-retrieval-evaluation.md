@@ -1,6 +1,6 @@
 # Design: real-source ingestion, multi-tenant retrieval and evaluation
 
-Status: **draft for review**, 2026-12-08 (updated 2026-12-09: collections and per-category answers, sections 2b and 3.5; user-set page sizes and /more, section 2b.1). Tracker items: E-023 (real Jira and Confluence), E-015 / E-016 / E-022 (LangSmith tracing, datasets, RAG-triad judges), E-017 (LangGraph flow), E-018 (deployment), plus the standing requirements (real incremental ingestion, two-tenant isolation, cost logging, monitoring).
+Status: **draft for review**, 2026-12-08 (updated 2026-12-10: storage per record type and LLM-written chunk context, sections 4.1–4.2; 2026-12-09: collections and per-category answers, sections 2b and 3.5; user-set page sizes and /more, section 2b.1). Tracker items: E-023 (real Jira and Confluence), E-015 / E-016 / E-022 (LangSmith tracing, datasets, RAG-triad judges), E-017 (LangGraph flow), E-018 (deployment), plus the standing requirements (real incremental ingestion, two-tenant isolation, cost logging, monitoring).
 
 This repo should show, end to end, how a production RAG agent is built: real sources, incremental sync, tenant isolation, a measured retrieval pipeline, an LLM gate, evaluation that runs offline and in production, and the LangChain stack where it helps. Every component is a plain Python function with a config object, so models and parameters can be swapped without touching the flow, and each choice is backed by an eval rather than a guess.
 
@@ -290,6 +290,8 @@ def run_ingestion(tenant_id: str, source: str, mode: str, cfg: AppConfig) -> Syn
 
     # ── 4. Chunk, embed, store ────────────────────────────────────────────────
     chunks = chunk_documents(changed_docs, cfg=cfg.chunking)            # keeps sentence indexes and parent IDs
+    if cfg.enrichment.enabled:                                          # off until the eval shows a gain (section 4.2)
+        chunks = write_chunk_context(chunks, changed_docs, cfg=cfg.enrichment)   # LLM-written context, open-weight model by default
     embedded_chunks = embed_chunks(chunks, cfg=cfg.embedding)           # one model per store, cached
     register_sources(tenant, changed_docs, cfg=cfg.store)               # kb_sources: lifecycle, hash, locator
     stored_count = store_chunks(tenant, embedded_chunks, cfg=cfg.store) # each chunk to kb_tickets or kb_documents by type
@@ -474,7 +476,7 @@ chunks = chunk_documents(docs, cfg: ChunkConfig)     # chunking/strategies.py
 vectors = embed_chunks(chunks, cfg: EmbeddingConfig) # embedding/embedder.py
 ```
 
-**`ChunkConfig`**: `strategy` (`fixed` | `sentence` | `hierarchical`), `chunk_tokens` (128), `overlap_tokens`, `hierarchy_levels` (e.g. 512 → 128), `respect_headings` (split on markdown headings first), and for tables `table_strategy` (`row` | `table` | `sheet_summary`), `max_rows_per_chunk`, `key_column`, `include_header` (section 3.5).
+**`ChunkConfig`**: `strategy` (`fixed` | `sentence` | `hierarchical`), `chunk_tokens` (128), `overlap_tokens`, `hierarchy_levels` (e.g. 512 → 128), `respect_headings` (split on markdown headings first), `keep_code_blocks` and `keep_tables` (never split a code block or a table across chunks).
 
 The chunker writes everything the query-time strategies need, so the strategy can change without re-ingesting:
 - every sentence gets `(doc_id, sentence_index)`, so **sentence window** can fetch neighbours by index;
@@ -482,6 +484,34 @@ The chunker writes everything the query-time strategies need, so the strategy ca
 - tickets keep today's field-aware text (key + summary + description + root cause + resolution), so short Jira records stay one chunk.
 
 **`EmbeddingConfig`**: `provider` (gemini), `model` (`gemini-embedding-001`), `dimensions` (768), `task_type`, `batch_size`, `cache` (the existing SQLite cache). The rule from v1 stays: one embedding model per store, never a fallback model (vectors from two models are not comparable). Changing the model means a re-embed into a new collection and a switch-over.
+
+### 4.1 How each record type is stored
+
+| Record | Collection | Unit that is searched (embedded) | Unit that is sent to the LLM | Not embedded (metadata, shown in the answer) |
+|---|---|---|---|---|
+| **Jira ticket** | `kb_tickets` | **the whole ticket as one chunk**: header + summary + description + root cause + resolution (field-aware text, as in v1); a ticket longer than about 1,000 tokens (long descriptions or pasted logs) is split at its fields, never mid-field, with the header repeated on each part | the whole ticket | comments (shown in the references), status, priority, dates, engine, components, link |
+| **Confluence page** (runbook, standard, design doc) | `kb_documents` | **128-token leaves** inside **512-token parents**, split on headings first (a heading starts a new chunk), with code blocks and tables kept whole; every sentence keeps `(doc_id, sentence_index)` | the matched leaf grown by the retrieval strategy: sentence window, parent (auto-merge) or the leaf itself (`context_strategy`, section 6) | page title, space, labels, owner, last updated, link |
+| **Google Doc** | `kb_documents` | as Confluence (exported as markdown) | as Confluence | as Confluence |
+
+Why the difference: a ticket is short and its meaning spans all its fields (symptom, cause, fix), so splitting it into sentences would separate the symptom from the fix; a runbook is long and a question usually targets one step or one section, so small search units find it precisely and the window or parent supplies the surrounding steps ("search small, send bigger").
+
+Every chunk is embedded with a **header** (title › section, source, engine; section 3.5), and optionally with an **LLM-written context line** (section 4.2).
+
+### 4.2 LLM-written chunk context (contextual retrieval)
+
+A short header helps, but it can't say what a passage *means*: "a small portrait behind glass at the Louvre" never names the Mona Lisa, and "lock queue behind ALTER TABLE" never says "nightly stall". Contextual retrieval asks an LLM, once per chunk at ingestion, to write 50–100 tokens that place the chunk in its document and name what it refers to; that text is prepended before embedding and before keyword indexing. Anthropic reports 49% fewer failed top-20 retrievals with contextual embeddings plus contextual BM25, and 67% with reranking added.
+
+```python
+chunks = write_chunk_context(chunks, docs, cfg=cfg.enrichment)   # enrichment/context.py
+```
+
+- **Input**: the chunk plus its document (or, for long documents, the section and the page summary). **Output**: a short context line, plus for tickets the symptom phrasings and error strings an engineer might type ("nightly stall", "queries hang at 02:00", `canceling statement due to conflict with recovery`), which is exactly what the paraphrase eval missed.
+- **Model**: an **open-weight model run locally** (Ollama or vLLM; e.g. a small Qwen or Llama instruct model) is the default, because this step runs on every chunk at ingestion: no per-token cost, no document text leaves the machine, and it shows the local-model path end to end. A hosted `fast`-tier model (Claude Haiku) is the comparison. Low temperature; a fixed prompt version.
+- **Storage**: the generated text goes in its own column (`chunk_context`), with the model name, version and prompt version. It is used **only for finding chunks** (embedding and keyword index); it is **never shown as evidence** and never quoted in Section 1 or cited in the grounded summary, because generated text can be wrong.
+- **Cost control**: runs only for new or changed chunks (content hash), cached by `(model, prompt_version, chunk hash)`; re-running with a new model or prompt is a deliberate re-index.
+- **Flag**: `cfg.enrichment.enabled`, **off until measured**: the paraphrase eval (question styles, especially indirect and error-message questions) and the golden set run with and without it, with each candidate model; it is switched on only if recall improves without hurting the forbidden-ticket rate.
+
+`EnrichmentConfig`: `enabled`, `model_tier` (`local` | `fast`), `model`, `prompt_version`, `max_context_tokens` (100), `include_symptom_lines` (tickets), `batch_size`, `cache`.
 
 ---
 
@@ -752,6 +782,7 @@ dbre_agent/
   sources/      base.py, jira.py, confluence.py, gdocs.py, convert.py (ADF/XHTML → markdown)
   ingest/       pipeline.py, sync_state.py, lifecycle.py (obsolete, delete, purge), categories.py (classify_document_category)
   chunking/     strategies.py
+  enrichment/   context.py (write_chunk_context: LLM-written chunk context, local open-weight model by default)
   embedding/    embedder.py (cache kept)
   stores/       base.py, pgvector.py, pinecone.py, qdrant.py
   retrieval/    query.py, categories.py (query_ticket_history, ...), narrow.py, sentence_window.py, auto_merge.py, filters.py
@@ -777,7 +808,7 @@ The v1 modules (`helper/*`, `vectordb_rag_troubleshooting.py`, `seed.py`) are **
 2. Tenancy: `tenant_id` everywhere, RLS, Pinecone namespaces, the isolation tests (with seed data, before any real source).
 3. Collections (`kb_sources`, `kb_tickets`, `kb_documents`, partitioned by tenant); two free Atlassian sites; `populate_sources.py`; Jira connector (`seed_full`, `sync_incremental`, `retire_obsolete`).
 4. Confluence connector; then Google Docs.
-5. Chunker with sentence and parent indexes; `query_vector_db()` strategies; strategy eval on real documents.
+5. Chunker with sentence and parent indexes; `query_vector_db()` strategies; strategy eval on real documents; then `write_chunk_context` with a local open-weight model (Ollama) vs Claude Haiku, measured with the paraphrase eval and the golden set before it is switched on.
 6. LangGraph flow with checkpointer; LangSmith tracing with tenant metadata.
 7. Grounded summary + local groundedness checker; triad evaluators ported from `ai-benchmarks`.
 8. LangSmith datasets, experiments, online evaluator, alerts; cost report.
@@ -800,3 +831,4 @@ Steps 1–2 fit around the Academy courses; steps 3 onward follow the LCAE exam,
 8. Narrowing thresholds per category (`min_score`, `relative_cutoff`, `max_items`): calibrate on the eval set; start values in section 2b are guesses.
 9. Document categories: are the rules (labels, spaces, folders, title words) enough for the two tenants' real pages?
 10. "Show more": hint line + `/more` (default), or the interactive y/N prompt (`display.ask_before_more`)? And should newly shown items update the summary automatically?
+11. Chunk-context model: which local open-weight model (size vs quality vs ingestion time) and whether its gain justifies the ingestion cost, decided by the paraphrase eval and the golden set.
