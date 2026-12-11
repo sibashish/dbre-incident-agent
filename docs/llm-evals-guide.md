@@ -243,6 +243,8 @@ The golden eval measures stages 1–4 at two points inside one function. The pla
 | `eval_final_answer()` | Section 2 answer (`generate_first_guidance()`) | answer relevance, correctness vs a reference answer, groundedness, judged by a second LLM; judge checked against hand labels | yes |
 | `run_eval_report()` | all of the above | one table per stage, vs the previous run; names the first stage that got worse | — |
 
+Each eval is first written by hand as a learning exercise: the specs (inputs, metrics, function signatures, expected numbers) and a plain-language walkthrough of how the `eval_retrieval()` functions fit together (`load_golden_cases()` → `eval_retrieval()` calling `query_candidates()`, `to_ranked_ids()`, `score_ranking()` → `summarize_retrieval()` → `display_retrieval_report()`, tied together by `main()`) are kept in my private study notes (`eval-exercises.md`); the finished code lands in `evals/stage_evals/`.
+
 Reference numbers today (Docker, seed `b55aab62c421`, no LLM): tickets after search recall@3 100%, hit@1 97.1%, MRR 0.985; after the reranker hit@1 100%, MRR 1.000 (it fixes `bench-q2`); playbooks hit@1 82.6%, MRR 0.909.
 
 ### Gaps and what's planned
