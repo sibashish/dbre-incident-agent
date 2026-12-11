@@ -597,6 +597,25 @@ def to_playbook_record(playbook: dict) -> tuple[str, str, str, dict]:
 RUNBOOK_RECORDS = [to_ticket_record(t) for t in TICKETS]
 PLAYBOOK_RECORDS = [to_playbook_record(p) for p in PLAYBOOKS]
 
+
+def to_source_rows() -> list[dict]:
+    """kb_sources rows: one per ticket and playbook (link, lifecycle, owner, content hash)."""
+    rows = []
+    for (title, content, category, meta), ticket in zip(RUNBOOK_RECORDS, TICKETS):
+        rows.append({
+            "doc_id": meta["jira_ref"], "source_system": "jira", "content_type": "ticket", "title": title,
+            "url": meta["jira_url"], "category": category, "lifecycle": meta["status"], "owner": None,
+            "updated_at": meta["last_updated"], "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
+        })
+    for title, content, category, meta in PLAYBOOK_RECORDS:
+        rows.append({
+            "doc_id": meta["standard_id"], "source_system": "confluence", "content_type": "document", "title": title,
+            "url": meta["confluence_url"], "category": category, "lifecycle": "current", "owner": meta["owner"],
+            "updated_at": meta["last_updated"], "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
+        })
+    return rows
+
+
 # Changes whenever any record changes; seed.py stores it on every record so stale stores can be detected
 SEED_FINGERPRINT = hashlib.sha256(
     json.dumps([RUNBOOK_RECORDS, PLAYBOOK_RECORDS], sort_keys=True).encode("utf-8")

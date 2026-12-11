@@ -45,17 +45,17 @@ flowchart TD
     DISP -->|pinecone| PCH["helper/pinecone_vectordb_helper.py"]
 
     subgraph Local["Local Docker · PostgreSQL 17"]
-        D1[(dba_runbooks)]
-        D2[(dba_architecture_standards)]
+        D1[(kb_tickets)]
+        D2[(kb_documents)]
     end
     subgraph AWS["AWS Aurora PostgreSQL 16 · verify-full TLS"]
-        A1[(dba_runbooks)]
-        A2[(dba_architecture_standards)]
+        A1[(kb_tickets)]
+        A2[(kb_documents)]
         SM[Secrets Manager<br/>master password]
     end
     subgraph PC["Pinecone Serverless · dbre-knowledge-base"]
-        P1[(namespace: dba_runbooks)]
-        P2[(namespace: dba_architecture_standards)]
+        P1[(namespace: kb_tickets)]
+        P2[(namespace: kb_documents)]
     end
 
     PGH -->|HNSW cosine + GIN full-text| Local
@@ -86,8 +86,8 @@ flowchart TD
 
 ### RAG Pipeline (`vectordb_rag_troubleshooting.py`)
 1. **Retrieve from two collections:**
-   - A `hybrid` search over `dba_runbooks` (past Jira fixes such as `DBRE-104`, with `jira_ref`, `engine`, `severity`, `status` and `last_updated` metadata), top 3 results. If the symptom names one database engine (for example `MySQL`, `InnoDB`, `ERROR 1205 (HY000)`, `PostgreSQL`, `pg_wal`), tickets for other engines are dropped first, so a MySQL error can't be matched to a PostgreSQL fix. Multi-engine tickets always stay; `ENGINE_FILTER=off` turns this off.
-   - A `dense` search over `dba_architecture_standards` (domain playbooks such as `STD-CONN-01`, with `standard_id`, `owner`, `last_updated` and `confluence_url` metadata), top 3 results. Playbook similarity scores sit in a narrow band, so the right playbook is often not the top hit; the gate picks at most one.
+   - A `hybrid` search over `kb_tickets` (past Jira fixes such as `DBRE-104`, with `jira_ref`, `engine`, `severity`, `status` and `last_updated` metadata), top 3 results. If the symptom names one database engine (for example `MySQL`, `InnoDB`, `ERROR 1205 (HY000)`, `PostgreSQL`, `pg_wal`), tickets for other engines are dropped first, so a MySQL error can't be matched to a PostgreSQL fix. Multi-engine tickets always stay; `ENGINE_FILTER=off` turns this off.
+   - A `dense` search over `kb_documents` (domain playbooks such as `STD-CONN-01`, with `standard_id`, `owner`, `last_updated` and `confluence_url` metadata), top 3 results. Playbook similarity scores sit in a narrow band, so the right playbook is often not the top hit; the gate picks at most one.
 2. **Three-tier Pydantic gate (`RelevanceCheck`)**, on the selected LLM provider (Gemini at `temperature=0.0`; Claude at `CLAUDE_EFFORT`, since current Claude models don't accept `temperature`):
    - `is_valid_db_issue`: rejects off-topic prompts before any context is injected.
    - `relevant_standard_id`: picks the one candidate playbook whose own text names the symptom's category, or none. It judges by the categories a playbook lists, not by general relatedness.

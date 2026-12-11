@@ -18,7 +18,7 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
    * Parses `--llm-provider`, defaulting to `$LLM_PROVIDER`, then `gemini`. It selects the LLM for the gate (step 6) and synthesis (step 7) only.
    * Verifies the backend is reachable: Pinecone by listing indexes; PostgreSQL by running `SELECT 1` with `connect_timeout=5`.
    * Prints a remediation command if local Docker is stopped, Aurora is paused or unreachable, `PINECONE_API_KEY` is missing, or AWS STS credentials have expired.
-2. **Store Setup and Seeding (`seed.py`, checked by `verify_stores_ready`):** `seed.py --db-target <target>` initializes two collections through the backend dispatchers and loads them from `seed_data.py`: `dba_runbooks` (22 Jira-style tickets) and `dba_architecture_standards` (8 Confluence-style playbooks). At start-up the assistant only checks them: it stops on an empty store and warns on a stale one.
+2. **Store Setup and Seeding (`seed.py`, checked by `verify_stores_ready`):** `seed.py --db-target <target>` initializes two collections through the backend dispatchers and loads them from `seed_data.py`: `kb_tickets` (22 Jira-style tickets) and `kb_documents` (8 Confluence-style playbooks). At start-up the assistant only checks them: it stops on an empty store and warns on a stale one.
    * **PostgreSQL:** creates the `vector` extension, `VECTOR(768)` tables, **HNSW** cosine indexes and **GIN** full-text indexes.
    * **Pinecone:** creates a 768-dimension cosine Serverless index if missing. Each table name becomes a **namespace**.
    * Seeding is non-interactive. Without flags `seed.py` fills only empty collections; `--reset` drops and reloads both; `--check` only reports. Every record carries `SEED_FINGERPRINT` (a hash of the seed data), so a collection with older data is reported as stale, and the evals refuse to run on it. On Pinecone, `seed.py` waits until the namespace reports every record, because writes are eventually consistent.
@@ -28,13 +28,13 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
    * Pinecone records use `jira_ref` / `standard_id` as their ID and are **upserted**. PostgreSQL rows are **inserted** with a `SERIAL` primary key.
 4. **Interactive Incident Capture (`run_query`):** Prompts the engineer for a database symptom in a continuous CLI loop (`exit`/`quit`/`q` to stop).
 5. **Dual-Collection Retrieval (RAG Step 1 — Retrieve):** Runs two lookups **one after the other** through `query_vector_db()`. Each lookup embeds the symptom separately.
-   * **`dba_runbooks`: hybrid search (`search_type="hybrid"`, `top_k=3`).** On PostgreSQL, the score is `alpha × dense + (1 − alpha) × sparse`, with `alpha=0.5`:
+   * **`kb_tickets`: hybrid search (`search_type="hybrid"`, `top_k=3`).** On PostgreSQL, the score is `alpha × dense + (1 − alpha) × sparse`, with `alpha=0.5`:
      * dense = cosine similarity (`1 − (embedding <=> query)`, HNSW).
      * sparse = keyword ranking (`ts_rank_cd(..., plainto_tsquery('simple', query))`, GIN).
 
      Pinecone has no sparse index, so the dispatcher runs this lookup as `dense`.
    * **Engine filter (tickets and engine-specific playbooks):** `detect_engine_family()` looks for exactly one engine family in the symptom (regex on words like `MySQL`, `InnoDB`, MySQL-style `ERROR 1205 (HY000)` codes, `PostgreSQL`, `pg_*`, `MongoDB`, `Redis`). If it finds one, the lookup over-fetches 3× and `filter_by_engine()` drops tickets whose `engine` metadata names a different engine. Multi-engine tickets stay; no or several detected engines means no filter. Playbooks with an `engines` metadata list (STD-CONN-01 and STD-PERF-02 list mysql and postgres) are filtered the same way, so the performance playbook can't be offered for an Oracle or MongoDB symptom; playbooks without the list (network, backup, security) apply to any engine. It runs after retrieval, so it works the same on every backend. `ENGINE_FILTER=off` disables it.
-   * **`dba_architecture_standards`: dense search (`search_type="dense"`, `top_k=3`).** Returns the 3 closest internal Confluence playbooks as candidates. With only a few broad playbooks, similarity scores sit in a narrow band (about 0.65–0.82), and the right playbook was often ranked 2nd or 3rd, so the gate chooses among the top 3 instead of accepting or rejecting only the top hit.
+   * **`kb_documents`: dense search (`search_type="dense"`, `top_k=3`).** Returns the 3 closest internal Confluence playbooks as candidates. With only a few broad playbooks, similarity scores sit in a narrow band (about 0.65–0.82), and the right playbook was often ranked 2nd or 3rd, so the gate chooses among the top 3 instead of accepting or rejecting only the top hit.
    * **Known limitation:** `plainto_tsquery` requires *every* query token to match. Full error messages almost never match every token, so the sparse score is usually 0 and the hybrid score is exactly half the dense score. In the 2026-12-03 benchmark this happened on all 5 queries. Switching to OR-joined tokens is on the roadmap (see Pattern C).
 6. **Three-Tier Pydantic Scope & Relevance Gate (`RelevanceCheck`):** Steps 5 and 6 live in `run_retrieval_and_gate()`, which the eval suite also calls directly. It passes the symptom and raw candidates to `call_llm()` **before printing any matches to stdout**. `call_llm()` routes to `call_gemini()` (`temperature=0.0`) or `call_claude()` (Haiku 5.5 → Sonnet 5.5; `temperature` is ignored and `CLAUDE_EFFORT` sets thinking depth). The gate enforces three rules:
    * Reject off-topic queries (`is_valid_db_issue`).
@@ -70,7 +70,7 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
 
 > **Status:** not implemented in this repo. Today both collections are seeded by `seed.py` from the hand-written records in `seed_data.py`. This section describes how a production deployment would keep them in sync with the authoritative systems of record.
 
-### A. Continuous Jira Ingestion (`dba_runbooks`)
+### A. Continuous Jira Ingestion (`kb_tickets`)
 * **Event-Driven Webhook + Scheduled Delta Sync:** Two ways to pick up changes:
   * A Jira webhook that fires when a `DBRE` incident moves to `Resolved` / `Done`.
   * An hourly AWS Lambda / Kubernetes CronJob that queries Jira's REST API (`updated >= -1h`).
@@ -80,9 +80,9 @@ Retrieval latency for the three backends is measured in the separate `ai-benchma
   * Upsert by `jira_ref`, so updated post-mortems replace stale vectors.
 * **Upserts need different work per backend:**
   * **Pinecone:** already upserts by ID (`store_pinecone_record`).
-  * **PostgreSQL:** `store_pg_record()` only inserts. It needs a unique index such as `CREATE UNIQUE INDEX ON dba_runbooks ((metadata->>'jira_ref'))` and an `INSERT … ON CONFLICT … DO UPDATE`. Otherwise every re-sync adds a duplicate row.
+  * **PostgreSQL:** `store_pg_record()` only inserts. It needs a unique index such as `CREATE UNIQUE INDEX ON kb_tickets ((metadata->>'jira_ref'))` and an `INSERT … ON CONFLICT … DO UPDATE`. Otherwise every re-sync adds a duplicate row.
 
-### B. Confluence Playbook Sync (`dba_architecture_standards`)
+### B. Confluence Playbook Sync (`kb_documents`)
 * **Confluence REST API + Section-Level Chunking:** A scheduled sync job scans the designated DBRE Confluence spaces (`Database Connectivity`, `Performance Tuning`, `Network`, `Backup & Recovery`, `Security`). It uses each page's `version.number` / `lastUpdated` timestamp to detect changes.
 * **Markdown Normalization & Metadata Grounding:** For each changed page:
   * Convert the Confluence storage XHTML to clean Markdown.
@@ -233,7 +233,7 @@ def store_pg_record(
 ```
 
 ### Pattern C: Hybrid Retrieval + Three-Tier Pydantic Gate (Post-Gate-Only Output)
-Runs hybrid search (`top_k=3`) on `dba_runbooks` and dense search (`top_k=3`) on `dba_architecture_standards` through the dispatcher. Only candidates verified by `RelevanceCheck` are displayed. Retrieval and the gate are in `run_retrieval_and_gate()`; the printing is in `run_query()`.
+Runs hybrid search (`top_k=3`) on `kb_tickets` and dense search (`top_k=3`) on `kb_documents` through the dispatcher. Only candidates verified by `RelevanceCheck` are displayed. Retrieval and the gate are in `run_retrieval_and_gate()`; the printing is in `run_query()`.
 
 ```python
 # run_retrieval_and_gate(symptom, vectordb_type, llm_provider)

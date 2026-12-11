@@ -88,10 +88,13 @@ def create_vector_table(
     db_url: str | None = None,
     db_target: DbTarget | None = None,
 ) -> None:
-    """Enables pgvector, creates the storage table, and builds HNSW + GIN indexes."""
+    """Enables pgvector, creates the storage table (and its schema, for a "schema.table" name), and builds HNSW + GIN indexes."""
+    schema, _, bare_name = table_name.rpartition(".")
     with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+            if schema:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema};")
             conn.commit()
             register_vector(conn)
 
@@ -110,19 +113,63 @@ def create_vector_table(
             )
             cur.execute(
                 f"""
-                CREATE INDEX IF NOT EXISTS idx_{table_name}_hnsw
+                CREATE INDEX IF NOT EXISTS idx_{bare_name}_hnsw
                 ON {table_name} USING hnsw (embedding vector_cosine_ops)
                 WITH (m = 16, ef_construction = 64);
                 """
             )
             cur.execute(
                 f"""
-                CREATE INDEX IF NOT EXISTS idx_{table_name}_fts_gin
+                CREATE INDEX IF NOT EXISTS idx_{bare_name}_fts_gin
                 ON {table_name} USING gin (to_tsvector('simple', title || ' ' || content));
                 """
             )
         conn.commit()
     logger.info(f"Initialized '{table_name}' (dims={dimensions}) with HNSW + GIN indexes.")
+
+
+def create_sources_table(table_name: str, db_url: str | None = None, db_target: DbTarget | None = None) -> None:
+    """kb_sources: one row per ticket or document (no vectors): where it came from, its link and lifecycle."""
+    schema, _, _ = table_name.rpartition(".")
+    with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            if schema:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema};")
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {table_name} (
+                    doc_id TEXT PRIMARY KEY,
+                    source_system TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT,
+                    category TEXT,
+                    lifecycle TEXT,
+                    owner TEXT,
+                    updated_at DATE,
+                    content_hash TEXT NOT NULL,
+                    seed_fingerprint TEXT
+                );
+                """
+            )
+        conn.commit()
+
+
+def store_source_rows(rows: list[dict], table_name: str, db_url: str | None = None, db_target: DbTarget | None = None) -> None:
+    """Upserts kb_sources rows by doc_id."""
+    columns = ["doc_id", "source_system", "content_type", "title", "url", "category",
+               "lifecycle", "owner", "updated_at", "content_hash", "seed_fingerprint"]
+    placeholders = ", ".join(["%s"] * len(columns))
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns[1:])
+    with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            for row in rows:
+                cur.execute(
+                    f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders}) "
+                    f"ON CONFLICT (doc_id) DO UPDATE SET {updates};",
+                    [row.get(c) for c in columns],
+                )
+        conn.commit()
 
 
 def store_pg_record(

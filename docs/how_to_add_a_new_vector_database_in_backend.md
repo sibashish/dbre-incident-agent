@@ -92,7 +92,7 @@ Create a dedicated helper module under `helper/` that handles connection pooling
 
 ### Pinecone Implementation (`helper/pinecone_vectordb_helper.py`)
 Because Pinecone does not use SQL tables or `ALTER TABLE` DDL, our helper maps relational concepts directly to Pinecone's architecture:
-* **Relational Table (`dba_runbooks`, `dba_architecture_standards`) $\rightarrow$ Pinecone `namespace`** inside a single 768-dimension `cosine` Serverless index (`dbre-knowledge-base`).
+* **Relational Table (`kb_tickets`, `kb_documents`) $\rightarrow$ Pinecone `namespace`** inside a single 768-dimension `cosine` Serverless index (`dbre-knowledge-base`).
 * **Combined Embeddings:** Embeds `f"{title}\n{content}"` via `embed_text(..., dimensions=768)` so both Jira error codes in titles and resolution steps in bodies are captured.
 * **Four Core Adapter Functions Implemented:**
   1. `create_pinecone_store(table_name, dimensions=768)` — Creates the Serverless index (`ServerlessSpec(cloud="aws", region="us-east-1")`) if missing and polls until `status["ready"]` is `True`.

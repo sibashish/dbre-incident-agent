@@ -52,3 +52,20 @@ def test_fingerprint_changes_with_the_data():
     records[0][0][3]["status"] = "Open"
     changed = hashlib.sha256(json.dumps(records, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     assert changed != seed_data.SEED_FINGERPRINT
+
+
+def test_source_rows_cover_every_ticket_and_playbook():
+    from seed_data import PLAYBOOKS, TICKETS, to_source_rows
+
+    rows = to_source_rows()
+    assert len(rows) == len(TICKETS) + len(PLAYBOOKS)
+    assert len({r["doc_id"] for r in rows}) == len(rows)
+    assert {r["content_type"] for r in rows} == {"ticket", "document"}
+    assert all(r["url"].startswith("https://") and ".example" in r["url"] for r in rows)
+
+
+def test_postgres_tables_live_in_their_own_schema():
+    from vectordb_rag_troubleshooting import DB_SCHEMA, TICKETS_TABLE, to_pg_table_name
+
+    assert DB_SCHEMA != "public"     # never share tables with v1 (public.dba_*)
+    assert to_pg_table_name(TICKETS_TABLE) == f"{DB_SCHEMA}.kb_tickets"

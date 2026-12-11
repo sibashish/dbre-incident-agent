@@ -16,9 +16,11 @@ from helper.pinecone_vectordb_helper import (
 )
 from helper.vector_database_helper_gemini import (
     build_pg_connection,
+    create_sources_table,
     create_vector_table,
     query_pg_vectors,
     store_pg_record,
+    store_source_rows,
 )
 
 # A record not updated for this long gets a staleness warning in Section 1 (about two years)
@@ -61,8 +63,17 @@ REDACTIONS = (
     (r"\b(?:[a-z0-9-]+\.){2,}(?:com|net|org|io|internal|local|corp|cloud|amazonaws\.com)\b", "<host>"),
 )
 
-RUNBOOKS_TABLE = "dba_runbooks"
-STANDARDS_TABLE = "dba_architecture_standards"
+# Own schema and kb_ (knowledge base) tables, so this repo never shares stores with v1 (public.dba_*)
+DB_SCHEMA = os.getenv("DB_SCHEMA", "knowledge")
+TICKETS_TABLE = "kb_tickets"
+DOCUMENTS_TABLE = "kb_documents"
+SOURCES_TABLE = "kb_sources"           # one row per ticket or document, no vectors (Postgres targets only)
+
+
+def to_pg_table_name(table_name: str) -> str:
+    """Schema-qualified Postgres name; Pinecone uses the bare name as its namespace."""
+    return f"{DB_SCHEMA}.{table_name}"
+
 
 class RelevanceCheck(BaseModel):
     is_valid_db_issue: bool
@@ -74,7 +85,7 @@ def create_store(table_name: str, vectordb_type: str, dimensions: int = 768) -> 
     if vectordb_type == "pinecone":
         create_pinecone_store(table_name=table_name, dimensions=dimensions)
     else:
-        create_vector_table(table_name=table_name, dimensions=dimensions, db_target=vectordb_type)
+        create_vector_table(table_name=to_pg_table_name(table_name), dimensions=dimensions, db_target=vectordb_type)
 
 
 def query_store_count(table_name: str, vectordb_type: str) -> int:
@@ -82,13 +93,25 @@ def query_store_count(table_name: str, vectordb_type: str) -> int:
         return query_pinecone_count(table_name=table_name)
     with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT to_regclass(%s);", (table_name,))
+            pg_table = to_pg_table_name(table_name)
+            cur.execute("SELECT to_regclass(%s);", (pg_table,))
             reg = cur.fetchone()
             if reg is None or reg[0] is None:
                 return 0
-            cur.execute(f"SELECT COUNT(*) FROM {table_name};")
+            cur.execute(f"SELECT COUNT(*) FROM {pg_table};")
             row = cur.fetchone()
             return int(row[0]) if row else 0
+
+
+def create_sources_store(vectordb_type: str) -> None:
+    """kb_sources lives in Postgres only; with Pinecone the registry is skipped for now."""
+    if vectordb_type != "pinecone":
+        create_sources_table(table_name=to_pg_table_name(SOURCES_TABLE), db_target=vectordb_type)
+
+
+def store_sources(rows: list[dict], vectordb_type: str) -> None:
+    if vectordb_type != "pinecone":
+        store_source_rows(rows, table_name=to_pg_table_name(SOURCES_TABLE), db_target=vectordb_type)
 
 
 def store_record(
@@ -102,7 +125,7 @@ def store_record(
     if vectordb_type == "pinecone":
         store_pinecone_record(title, content, category, metadata, table_name=table_name)
     else:
-        store_pg_record(title, content, category, metadata, table_name=table_name, db_target=vectordb_type)
+        store_pg_record(title, content, category, metadata, table_name=to_pg_table_name(table_name), db_target=vectordb_type)
 
 
 def query_vector_db(
@@ -116,7 +139,7 @@ def query_vector_db(
         effective_mode = "dense" if search_type in ("dense", "sparse", "hybrid") else search_type
         return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
     return query_pg_vectors(
-        query_text, search_type=search_type, top_k=top_k, table_name=table_name, db_target=vectordb_type
+        query_text, search_type=search_type, top_k=top_k, table_name=to_pg_table_name(table_name), db_target=vectordb_type
     )
 
 
@@ -213,7 +236,7 @@ def run_retrieval_and_gate(
         search_type="hybrid",
         # Over-fetch when filtering, so dropping wrong-engine tickets still leaves fetch_k candidates
         top_k=fetch_k * 3 if engine else fetch_k,
-        table_name=RUNBOOKS_TABLE,
+        table_name=TICKETS_TABLE,
         vectordb_type=vectordb_type,
     )
     if engine:
@@ -223,7 +246,7 @@ def run_retrieval_and_gate(
         query_text=symptom,
         search_type="dense",
         top_k=9 if engine else 3,
-        table_name=STANDARDS_TABLE,
+        table_name=DOCUMENTS_TABLE,
         vectordb_type=vectordb_type,
     )
     if engine:

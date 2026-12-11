@@ -1,4 +1,4 @@
-"""Seeds the runbook and playbook stores of one vector backend from seed_data.py, without prompting.
+"""Seeds the ticket and document stores (kb_tickets, kb_documents) and the kb_sources registry of one backend from seed_data.py, without prompting.
 
 Run it before demos and evals. Every record carries the data's fingerprint (seed_data.SEED_FINGERPRINT),
 so the assistant and the evals can tell when a store holds older seed data.
@@ -19,18 +19,23 @@ load_dotenv()
 
 from helper.pinecone_vectordb_helper import drop_pinecone_namespace  # noqa: E402
 from helper.vector_database_helper_gemini import build_pg_connection  # noqa: E402
-from seed_data import PLAYBOOK_RECORDS, RUNBOOK_RECORDS, SEED_FINGERPRINT  # noqa: E402
+from seed_data import PLAYBOOK_RECORDS, RUNBOOK_RECORDS, SEED_FINGERPRINT, to_source_rows  # noqa: E402
 from vectordb_rag_troubleshooting import (  # noqa: E402
-    RUNBOOKS_TABLE,
-    STANDARDS_TABLE,
+    DOCUMENTS_TABLE,
+    SOURCES_TABLE,
+    TICKETS_TABLE,
+    create_sources_store,
     query_store_count,
     create_store,
     query_vector_db,
     store_record,
+    store_sources,
+    to_pg_table_name,
     verify_target_available,
 )
 
-STORES = {RUNBOOKS_TABLE: RUNBOOK_RECORDS, STANDARDS_TABLE: PLAYBOOK_RECORDS}
+STORES = {TICKETS_TABLE: RUNBOOK_RECORDS, DOCUMENTS_TABLE: PLAYBOOK_RECORDS}
+SOURCE_ROWS = to_source_rows()
 # Any text works: the probe only reads the top hit's fingerprint (every record carries the same one)
 PROBE_QUERY = "database incident"
 PINECONE_WAIT_SECONDS = 60
@@ -50,8 +55,24 @@ def store_status(table: str, vectordb_type: str) -> str:
     return "current"
 
 
+def sources_status(vectordb_type: str) -> str:
+    """kb_sources: 'current' when every row is there with this seed's fingerprint."""
+    create_sources_store(vectordb_type)
+    with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
+        with conn.cursor() as cur:
+            pg_table = to_pg_table_name(SOURCES_TABLE)
+            cur.execute(f"SELECT COUNT(*), COUNT(*) FILTER (WHERE seed_fingerprint = %s) FROM {pg_table};", (SEED_FINGERPRINT,))
+            total, current = cur.fetchone()
+    if total == 0:
+        return "empty"
+    return "current" if total == current == len(SOURCE_ROWS) else "stale"
+
+
 def seed_status(vectordb_type: str) -> dict[str, str]:
-    return {table: store_status(table, vectordb_type) for table in STORES}
+    status = {table: store_status(table, vectordb_type) for table in STORES}
+    if vectordb_type != "pinecone":
+        status[SOURCES_TABLE] = sources_status(vectordb_type)
+    return status
 
 
 def delete_store_records(table: str, vectordb_type: str) -> None:
@@ -60,7 +81,7 @@ def delete_store_records(table: str, vectordb_type: str) -> None:
         return
     with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
         with conn.cursor() as cur:
-            cur.execute(f"DROP TABLE IF EXISTS {table};")
+            cur.execute(f"DROP TABLE IF EXISTS {to_pg_table_name(table)};")
         conn.commit()
 
 
@@ -75,6 +96,11 @@ def wait_for_pinecone_count(table: str, expected: int) -> None:
 
 
 def store_seed_records(table: str, vectordb_type: str) -> None:
+    if table == SOURCES_TABLE:
+        create_sources_store(vectordb_type)
+        store_sources([{**row, "seed_fingerprint": SEED_FINGERPRINT} for row in SOURCE_ROWS], vectordb_type)
+        print(f"  Seeded {table} with {len(SOURCE_ROWS)} rows.")
+        return
     records = STORES[table]
     create_store(table_name=table, vectordb_type=vectordb_type, dimensions=768)
     for title, content, category, meta in records:
@@ -92,7 +118,7 @@ def store_seed_records(table: str, vectordb_type: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Seed the runbook and playbook stores from seed_data.py.")
+    parser = argparse.ArgumentParser(description="Seed kb_tickets, kb_documents and kb_sources from seed_data.py.")
     parser.add_argument(
         "--db-target",
         choices=["docker", "aurora", "pinecone"],
@@ -100,7 +126,7 @@ def main() -> int:
         help="Vector backend to seed (default: $DB_TARGET, else docker).",
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--reset", action="store_true", help="Drop both stores and seed them again.")
+    mode.add_argument("--reset", action="store_true", help="Drop the stores and seed them again.")
     mode.add_argument("--check", action="store_true", help="Only report; exit 1 if a store is empty or stale.")
     args = parser.parse_args()
 
