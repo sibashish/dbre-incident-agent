@@ -217,6 +217,10 @@ The sample data moved out of the assistant into `seed_data.py` and is loaded by 
 
 How the golden eval scores two points of one run: `eval_run()` calls `run_retrieval_and_gate()` per case and records `retrieved_jira` / `retrieved_standards` (**after search, engine filter and reranker**, stages 1–3) and `shown_jira` / `attached_standard` (**after the gate**, stage 4). `compute_metrics()` turns them into the metrics above; `evals/compare_baseline.py` (`print_comparison()`) compares a run with the committed `evals/results/latest-<target>[-claude].json`. Saved comparison runs: `evals/results/comparisons/`.
 
+### Recall, in short
+
+**Recall** = right answers returned / all right answers that exist ("did we find them?"). Retrieval is scored as **recall@k**: is the right record inside the top k the next stage sees? Example, expected `DBRE-104` and `DBRE-258`: top 3 `[104, 258, 276]` → 1.0; `[104, 192, 276]` → 0.5 (fractional) or 0 (all-or-nothing); then average over the cases that **have** expected IDs (34 for tickets, 46 for playbooks; off-topic and no-runbook cases are excluded and scored by other metrics). This repo scores tickets **all-or-nothing** (every expected ID in the top k) and playbooks **any acceptable one**. Its partner is **precision** (of what we returned, how much is right): returning more raises recall and lowers precision, so both are read at a fixed k. Recall is checked first because nothing after search (reranker, gate, LLM) can recover a record that was never retrieved. Here it appears twice: `retrieval_recall` (after search) and `jira_recall` (after the gate); comparing them shows where a ticket was lost.
+
 ### End-to-end and judge evals (separate repos)
 
 | Benchmark | Repo and files | Stage | What it measures |
