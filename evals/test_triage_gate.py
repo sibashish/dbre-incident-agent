@@ -19,24 +19,26 @@ from pathlib import Path
 import pytest
 
 from evals.compare_baseline import print_comparison
-from helper.llm import select_llm_provider
+from config import load_config
 from helper.reranker_helper import is_reranker_enabled, to_reranker_label
 from seed import seed_status
 from seed_data import SEED_FINGERPRINT
-from vectordb_rag_troubleshooting import is_engine_filter_enabled, run_retrieval_and_gate
+from vectordb_rag_troubleshooting import run_retrieval_and_gate
 
 EVAL_DIR = Path(__file__).parent
 GOLDEN_FILE = EVAL_DIR / "triage_golden.json"
 RESULTS_DIR = EVAL_DIR / "results"
 DB_TARGET = os.getenv("EVAL_DB_TARGET", "docker")
-LLM_PROVIDER = select_llm_provider()
+# Settings for the whole run: config/default.yaml + environment overrides (LLM_PROVIDER, RERANKER, GATE_IMPL, ...)
+CFG = load_config(overrides=[f"store.target={DB_TARGET}"])
+LLM_PROVIDER = CFG.llm.provider
 BASE_RUN_NAME = DB_TARGET if LLM_PROVIDER == "gemini" else f"{DB_TARGET}-{LLM_PROVIDER}"
 # The reranker is on by default; runs without it get their own results file, compared with the default baseline
-GATE_IMPL = os.getenv("GATE_IMPL", "hand")   # "langchain" runs the LangChain structured-output gate (comparison only)
-RUN_NAME = BASE_RUN_NAME if is_reranker_enabled() else f"{BASE_RUN_NAME}-norerank"
+GATE_IMPL = CFG.gate.implementation   # "langchain" runs the LangChain structured-output gate (comparison only)
+RUN_NAME = BASE_RUN_NAME if is_reranker_enabled(CFG.reranker.enabled) else f"{BASE_RUN_NAME}-norerank"
 if GATE_IMPL != "hand":   # own results file, still compared against the hand-built baseline
     RUN_NAME = f"{RUN_NAME}-{GATE_IMPL}"
-RERANKER = to_reranker_label()
+RERANKER = to_reranker_label(CFG.reranker.enabled, CFG.reranker.model, CFG.reranker.revision)
 # Pin Gemini to one model so rate-limit fallbacks can't silently change what a run measures.
 # flash-lite is the model that answered the committed Gemini baselines; override with GEMINI_MODEL.
 EVAL_GEMINI_MODEL = os.environ.setdefault("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -114,13 +116,13 @@ def compute_metrics(rows: list[dict]) -> dict:
 @pytest.fixture(scope="module")
 def eval_run() -> dict:
     # Scores only mean something against the current seed data, so refuse to run on an empty or older store
-    status = seed_status(DB_TARGET)
+    status = seed_status(CFG.store)
     if set(status.values()) != {"current"}:
         pytest.fail(f"Stores not seeded with the current seed data ({status}). Run: python seed.py --db-target {DB_TARGET} --reset")
     cases = json.loads(GOLDEN_FILE.read_text())
     rows = []
     for case in cases:
-        runbook_hits, standard_hits, gate = run_retrieval_and_gate(case["query"], vectordb_type=DB_TARGET, llm_provider=LLM_PROVIDER)
+        runbook_hits, standard_hits, gate = run_retrieval_and_gate(case["query"], cfg=CFG)
         retrieved = [h["metadata"].get("jira_ref") for h in runbook_hits]
         # Mirror run_query: only gate-approved IDs that were actually retrieved are shown.
         shown = [j for j in gate.relevant_jira_ids if j in retrieved]
@@ -160,7 +162,7 @@ def eval_run() -> dict:
         "llm_model": LLM_MODEL,
         "gate_impl": GATE_IMPL,
         "reranker": RERANKER,
-        "engine_filter": "on" if is_engine_filter_enabled() else "off",
+        "engine_filter": "on" if CFG.retrieval.engine_filter.enabled else "off",
         "seed_fingerprint": SEED_FINGERPRINT,
         "cases": len(rows),
         "metrics": metrics,
@@ -174,7 +176,7 @@ def eval_run() -> dict:
     results_path.write_text(json.dumps(run, indent=2) + "\n")
 
     reranker_tag = "" if RERANKER == "off" else f" | rerank {RERANKER}"
-    reranker_tag += "" if is_engine_filter_enabled() else " | engine filter off"
+    reranker_tag += "" if CFG.retrieval.engine_filter.enabled else " | engine filter off"
     print(f"\n=== RelevanceCheck Gate Eval [{DB_TARGET} | {LLM_PROVIDER} | {LLM_MODEL}{reranker_tag}] — {len(rows)} cases ===")
     for name, value in metrics.items():
         limit = THRESHOLDS.get(name)

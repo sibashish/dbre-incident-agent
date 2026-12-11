@@ -1,0 +1,59 @@
+# Behaviour settings for the incident assistant, the seeding script and the evals.
+# Secrets and connection details (API keys, passwords, hosts, the Aurora secret ARN) stay in .env.
+#
+# Layers, last one wins:
+#   1. this file
+#   2. environment variables, for the names listed in ENV_OVERRIDES in config.py (RERANKER=off, LLM_PROVIDER=claude, ...)
+#   3. command-line flags (--db-target, --llm-provider, --reranker, --web-search) and --set section.key=value
+#
+# [storage] marks settings that change what is stored: after changing one, run `python seed.py --db-target <t> --reset`.
+
+store:
+  target: docker              # docker | aurora | pinecone
+  schema: knowledge           # [storage] Postgres schema; never public (v1 keeps public.dba_*)
+  tickets_table: kb_tickets   # [storage] Jira-style tickets (vectors)
+  documents_table: kb_documents   # [storage] Confluence-style playbooks (vectors)
+  sources_table: kb_sources   # [storage] one row per ticket or document (Postgres only)
+
+llm:
+  provider: gemini            # gemini | claude (embeddings always use Gemini)
+
+retrieval:
+  tickets:
+    search_mode: hybrid       # dense | sparse | hybrid | hybrid_rerank (Pinecone downgrades sparse/hybrid to dense)
+    top_k: 3                  # tickets the gate sees
+  documents:
+    search_mode: dense
+    top_k: 3                  # playbooks the gate sees (it picks at most one)
+  engine_filter:
+    enabled: true             # drop tickets and playbooks for another engine when the symptom names exactly one
+    overfetch_factor: 3       # fetch this many times more before filtering, so enough candidates remain
+
+reranker:
+  enabled: true               # local cross-encoder on tickets; skipped with a note if sentence-transformers isn't installed
+  model: BAAI/bge-reranker-v2-m3
+  revision: 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e   # pinned, so a model update can't change eval baselines
+  fetch_k: 9                  # tickets fetched before reranking down to retrieval.tickets.top_k
+
+gate:
+  implementation: hand        # hand (our helpers, default) | langchain (structured output, comparison only)
+  langchain_model: anthropic:claude-haiku-5-5
+
+web_search:
+  enabled: false              # Section 2 only, Claude provider only; the symptom is redacted first
+  max_uses: 3                 # searches per answer ($10 per 1,000 plus tokens)
+  domains:
+    - postgresql.org
+    - dev.mysql.com
+    - mariadb.com
+    - docs.aws.amazon.com
+    - cloud.google.com
+    - learn.microsoft.com
+    - docs.percona.com
+    - dba.stackexchange.com
+
+display:
+  stale_after_days: 730       # records older than this get a staleness warning in Section 1
+
+conversation:
+  max_history_messages: 12    # follow-up history sent to the LLM (the first exchange is always kept)

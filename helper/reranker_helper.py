@@ -17,58 +17,41 @@ import time
 
 logger = logging.getLogger("reranker_helper")
 
+# Model, pinned revision and fetch size come from config/default.yaml (reranker section).
 # v2-m3 over base: on the golden set it ranked the right ticket first in 14/14 cases (base 13/14)
 # and a wrong-engine ticket first in 1/6 trap cases (base 3/6)
-DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
-# Pinned Hub commit, so a model update can't silently change eval baselines
-DEFAULT_RERANKER_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 
-# Runbook candidates fetched from the vector store before reranking down to the gate's top 3
-RERANK_FETCH_K = int(os.getenv("RERANK_FETCH_K", "9"))
-
-_model = None
-
-
-def is_reranker_requested() -> bool:
-    return os.getenv("RERANKER", "bge").lower() == "bge"
+_models: dict[tuple[str, str | None], object] = {}
 
 
 def is_reranker_installed() -> bool:
     return importlib.util.find_spec("sentence_transformers") is not None
 
 
-def is_reranker_enabled() -> bool:
-    """On unless RERANKER=off, or sentence-transformers isn't installed (then retrieval runs without it)."""
-    return is_reranker_requested() and is_reranker_installed()
+def is_reranker_enabled(enabled: bool) -> bool:
+    """On when the config asks for it and sentence-transformers is installed (otherwise retrieval runs without it)."""
+    return enabled and is_reranker_installed()
 
 
-def _model_and_revision() -> tuple[str, str | None]:
-    model_name = os.getenv("RERANKER_MODEL", DEFAULT_RERANKER_MODEL)
-    default_revision = DEFAULT_RERANKER_REVISION if model_name == DEFAULT_RERANKER_MODEL else None
-    return model_name, os.getenv("RERANKER_REVISION", default_revision)
-
-
-def to_reranker_label() -> str:
-    """Identifies the reranker in eval results, e.g. 'BAAI/bge-reranker-base@2cfc18c', or 'off'."""
-    if not is_reranker_enabled():
+def to_reranker_label(enabled: bool, model_name: str, revision: str | None) -> str:
+    """Identifies the reranker in eval results, e.g. 'BAAI/bge-reranker-v2-m3@953dc6f', or 'off'."""
+    if not is_reranker_enabled(enabled):
         return "off"
-    model_name, revision = _model_and_revision()
     return f"{model_name}@{revision[:7]}" if revision else model_name
 
 
-def _load_model():
-    """Loads the cross-encoder once per process (a few seconds when cached)."""
-    global _model
-    if _model is None:
+def _load_model(model_name: str, revision: str | None):
+    """Loads the cross-encoder once per process and model (a few seconds when cached)."""
+    key = (model_name, revision)
+    if key not in _models:
         os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # keep the interactive CLI's stdout clean
         from sentence_transformers import CrossEncoder
 
-        model_name, revision = _model_and_revision()
         start_time = time.perf_counter()
-        _model = CrossEncoder(model_name, revision=revision)
+        _models[key] = CrossEncoder(model_name, revision=revision)
         elapsed_ms = (time.perf_counter() - start_time) * 1000
-        logger.info(f"reranker_model={model_name} | revision={revision} | device={_model.device} | load={elapsed_ms:.0f}ms")
-    return _model
+        logger.info(f"reranker_model={model_name} | revision={revision} | device={_models[key].device} | load={elapsed_ms:.0f}ms")
+    return _models[key]
 
 
 def _hit_text(hit: dict) -> str:
@@ -78,12 +61,12 @@ def _hit_text(hit: dict) -> str:
     return f"{title}. {hit['content']}"
 
 
-def rerank_with_cross_encoder(query: str, hits: list[dict], top_k: int) -> list[dict]:
+def rerank_with_cross_encoder(query: str, hits: list[dict], top_k: int, model_name: str, revision: str | None) -> list[dict]:
     """Scores each (query, hit) pair, adds 'rerank_score' (0-1), and returns the best top_k, best first."""
     if not hits:
         return hits
     start_time = time.perf_counter()
-    scores = _load_model().predict([(query, _hit_text(h)) for h in hits], show_progress_bar=False)
+    scores = _load_model(model_name, revision).predict([(query, _hit_text(h)) for h in hits], show_progress_bar=False)
     for hit, score in zip(hits, scores):
         hit["rerank_score"] = round(float(score), 4)
     ranked = sorted(hits, key=lambda h: h["rerank_score"], reverse=True)[:top_k]

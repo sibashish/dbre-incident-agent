@@ -7,8 +7,8 @@ from dotenv import load_dotenv
 load_dotenv()  # a real key from .env must win, or the evals that run after these tests would get the fake key
 os.environ.setdefault("GEMINI_API_KEY", "unused-in-unit-tests")  # the Gemini client is created at import time
 
+from config import load_config  # noqa: E402
 from vectordb_rag_troubleshooting import (  # noqa: E402
-    MAX_HISTORY_MESSAGES,
     IncidentSession,
     RelevanceCheck,
     detect_engine_family,
@@ -32,6 +32,10 @@ PLAYBOOK = {
 }
 
 
+# The shipped defaults, without this machine's environment overrides
+CFG = load_config(environ={})
+
+
 class FakeLLM:
     def __init__(self):
         self.calls = []
@@ -44,7 +48,7 @@ class FakeLLM:
 def make_session(**overrides):
     llm = FakeLLM()
     args = dict(symptom="ERROR 1205 lock wait timeout", matched_standard=PLAYBOOK, verified_jiras=[TICKET],
-                engine="mysql", llm_call=llm)
+                engine="mysql", cfg=CFG, llm_call=llm)
     args.update(overrides)
     return IncidentSession(**args), llm
 
@@ -130,10 +134,11 @@ def test_new_exit_and_unknown_commands():
 def test_history_is_trimmed_but_keeps_the_first_exchange():
     session, llm = make_session()
     session.generate_first_guidance()
-    for i in range(MAX_HISTORY_MESSAGES):
+    max_messages = CFG.conversation.max_history_messages
+    for i in range(max_messages):
         session.route_input(f"question {i}")
     sent = llm.calls[-1]["history"]
-    assert len(sent) == MAX_HISTORY_MESSAGES
+    assert len(sent) == max_messages
     assert "ERROR 1205" in sent[0]["content"]  # the original symptom is never dropped
 
 
@@ -169,7 +174,7 @@ def test_detect_stale_records():
 from types import SimpleNamespace  # noqa: E402
 
 from helper.claude_helper import _web_search_result  # noqa: E402
-from vectordb_rag_troubleshooting import redact_secrets, load_web_search_domains  # noqa: E402
+from vectordb_rag_troubleshooting import redact_secrets  # noqa: E402
 
 
 def test_redact_secrets_removes_hosts_addresses_and_secrets():
@@ -202,25 +207,24 @@ def test_web_search_result_collects_unique_sources_and_errors():
     assert result["errors"] == ["max_uses_exceeded"]
 
 
-def test_first_guidance_with_web_search_redacts_and_lists_sources(monkeypatch):
-    monkeypatch.delenv("WEB_SEARCH_DOMAINS", raising=False)
+def test_first_guidance_with_web_search_redacts_and_lists_sources():
     calls = []
 
-    def fake_web(prompt, system_instruction, allowed_domains):
-        calls.append({"prompt": prompt, "system": system_instruction, "domains": allowed_domains})
+    def fake_web(prompt, system_instruction, allowed_domains, max_uses):
+        calls.append({"prompt": prompt, "system": system_instruction, "domains": allowed_domains, "max_uses": max_uses})
         return {"text": "Use SHOW ENGINE INNODB STATUS.", "sources": [{"url": "https://dev.mysql.com/a", "title": "A"}], "errors": []}
 
     session, llm = make_session(symptom="ERROR 1205 on db1.prod.corp.com", web_search_call=fake_web, use_web_search=True)
     answer = session.generate_first_guidance()
     assert "db1.prod.corp.com" not in calls[0]["prompt"]
     assert "untrusted" in calls[0]["system"]
-    assert calls[0]["domains"] == load_web_search_domains()
+    assert calls[0]["domains"] == CFG.web_search.domains and calls[0]["max_uses"] == CFG.web_search.max_uses
     assert "https://dev.mysql.com/a" in answer and "redacted" in answer
     assert llm.calls == []  # the plain LLM path is not used for the first answer
     session.route_input("and then?")  # follow-ups go through the normal conversation, with the web answer in history
     assert llm.calls[0]["history"][1]["content"] == answer
 
 
-def test_load_web_search_domains_override(monkeypatch):
-    monkeypatch.setenv("WEB_SEARCH_DOMAINS", "postgresql.org, dev.mysql.com")
-    assert load_web_search_domains() == ["postgresql.org", "dev.mysql.com"]
+def test_web_search_domains_env_override():
+    cfg = load_config(environ={"WEB_SEARCH_DOMAINS": "postgresql.org, dev.mysql.com"})
+    assert cfg.web_search.domains == ["postgresql.org", "dev.mysql.com"]

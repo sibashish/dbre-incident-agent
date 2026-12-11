@@ -199,6 +199,54 @@ The sample data moved out of the assistant into `seed_data.py` and is loaded by 
 
 ---
 
+## 1b. Where in the pipeline each eval measures (component vs end-to-end)
+
+**Component eval**: scores one stage (or a few stages together) against known right answers, e.g. "was the right ticket retrieved?". **End-to-end eval**: scores the final answer the user sees, e.g. "was the answer correct and grounded?". This repo's golden eval is a **component eval of the retrieval-and-gate part** (search, engine filter, reranker, gate together, scored at two points). The final AI answer (Section 2) is **not** scored here; end-to-end answer quality has only been measured in the separate benchmarks.
+
+### The pipeline and which eval covers each stage
+
+| # | Stage (function) | What could go wrong | Covered by | Metric(s) |
+|---|---|---|---|---|
+| 1 | Vector search: `query_candidates()` → `query_vector_db()` (hybrid on `kb_tickets`, dense on `kb_documents`) | right ticket not among the candidates | golden eval: `evals/test_triage_gate.py` (`eval_run()`, `compute_metrics()`) on `evals/triage_golden.json`; ai-benchmarks `paraphrase-retrieval` | `retrieval_recall` (expected ticket in the candidates the gate sees); paraphrase: hit@1, hit@3, MRR, all@5 |
+| 2 | Engine filter: `detect_engine_family()`, `filter_by_engine()` (inside `query_candidates()`) | wrong-engine ticket kept, or right one dropped | golden eval (trap cases in the `forbidden_jira` field); unit tests `tests/test_incident_session.py` (`test_engine_detection_and_filter`, `test_engine_filter_drops_engine_specific_playbooks`) | `forbidden_top1_rate`, `forbidden_jira_rate` |
+| 3 | Cross-encoder reranker: `rerank_with_cross_encoder()` (`helper/reranker_helper.py`) | right ticket not ranked first | golden eval (ranking metrics read after reranking); ai-benchmarks `reranker-eval` (`eval_rerankers.py`: `main()`, `rerankers.py`: `build()`, `timed()`, on its own copy of `triage_golden.json`) | `jira_top1_rate`, `standard_top1_rate`; reranker-eval: right-first rate per reranker, latency |
+| 4 | Pydantic gate: `check_relevance()` → `build_gate_prompt()`, `check_relevance_hand_built()` / `check_relevance_langchain()` (`RelevanceCheck`) | off-topic accepted, wrong ticket approved, wrong or no playbook attached | **golden eval (main purpose)**: the gate's decisions against the labels | `scope_accuracy`, `jira_recall`, `forbidden_jira_rate`, `no_runbook_clean_rate`, `standard_precision`, `standard_recall`, `standard_attach_rate` |
+| 5 | Section 1, internal references: `compose_internal_references()`, `detect_stale_records()` | text rewritten, warnings missing | unit tests only (deterministic, no LLM): `tests/test_incident_session.py` (`test_detect_stale_records`, `test_sources_reprints_section_1`) | pass / fail |
+| 6 | Section 2, AI guidance: `IncidentSession.generate_first_guidance()` (+ `redact_secrets()` for web search) | wrong, unsupported or off-topic advice | **not evaluated in this repo**; redaction and the web-search plumbing are unit-tested (`test_redact_secrets_*`, `test_first_guidance_with_web_search_redacts_and_lists_sources`) | none yet |
+| 7 | Section 3, follow-ups: `IncidentSession.route_input()` and its command methods | history lost, records leaking into the LLM | unit tests with a fake LLM (`test_follow_up_question_carries_the_conversation`, `test_compare_*`, `test_history_is_trimmed_but_keeps_the_first_exchange`) | pass / fail (mechanics only, not answer quality) |
+
+How the golden eval scores two points of one run: `eval_run()` calls `run_retrieval_and_gate()` per case and records `retrieved_jira` / `retrieved_standards` (**after search, engine filter and reranker**, stages 1–3) and `shown_jira` / `attached_standard` (**after the gate**, stage 4). `compute_metrics()` turns them into the metrics above; `evals/compare_baseline.py` (`print_comparison()`) compares a run with the committed `evals/results/latest-<target>[-claude].json`. Saved comparison runs: `evals/results/comparisons/`.
+
+### End-to-end and judge evals (separate repos)
+
+| Benchmark | Repo and files | Stage | What it measures |
+|---|---|---|---|
+| `sentence-window-size` | ai-benchmarks (private); public copy `github.com/sibashish/sentence-window-benchmark`. `run_benchmark.py` (`main()`, `build_tree()`, `automerge_units()`, `fill()`), `ask.py` (`run()`), `judge.py` (`answer()`, `judge_context()`, `judge_correct()`, `judge_link()`, `judge_answer_relevance()`), data `data/docs.jsonl`, `data/questions.json` | **end-to-end**: storage strategy → retrieval → answer | context relevance, groundedness, answer relevance (the RAG triad) plus correctness and "said can't tell", at equal token budgets |
+| `rag-triad-judges` | ai-benchmarks: `judges.py` (`build_prompt()`, `judge_row()`), `run_judges.py` (`main()`, `summarize()`, `consistency()`), data `data/rows.jsonl` (built by `data/build_rows.py`) | the **judges themselves** (meta-eval) | how often each judge model labels context relevance, groundedness and answer relevance correctly, how consistent it is, and what it costs |
+| `paraphrase-retrieval` | ai-benchmarks: `run_eval.py` (`rank_bm25()`, `rank_dense()`, `fuse_rrf()`, `rerank_with_cross_encoder()`, `score_query()`, `evaluate_strategy()`), data `data/docs.json`, `data/tickets.json`, `data/queries.json` | retrieval only (component) | hit@1, hit@3, MRR, all@5 per question style (formal, casual, terse, symptom, indirect, error, jargon) |
+| `reranker-eval` | ai-benchmarks: `eval_rerankers.py`, `rerankers.py`, data `triage_golden.json`, `data/` | reranker only (component) | right ticket first, per reranker (none, bge-v2-m3, bge-base, Gemini listwise), latency |
+| `vectordb-speed` | ai-benchmarks: `benchmark.py` (`run_once()`, `benchmark()`) | retrieval latency (not quality) | seconds per query on docker, Aurora, Pinecone |
+
+### Planned evals for dbre-incident-agent: one eval per stage
+
+The golden eval measures stages 1–4 at two points inside one function. The plan (tracker E-027) splits them into **one eval per stage**, so a drop can be traced to the stage that caused it:
+
+| Eval (planned, `evals/stage_evals/`) | Stage it scores | Metrics | LLM? |
+|---|---|---|---|
+| `eval_retrieval()` | search + engine filter (`query_candidates()`) | recall@k, hit@1, MRR, forbidden@1 (tickets and playbooks) | no |
+| `eval_reranker()` | cross-encoder (`rerank_with_cross_encoder()`) | hit@1 and MRR before vs after, recall@9, cases fixed / broken, latency | no |
+| `eval_gate()` | Pydantic gate (`check_relevance()`) on fixed candidates | scope accuracy, ticket precision / recall, forbidden rate, no-runbook clean rate, playbook precision | yes |
+| `eval_final_answer()` | Section 2 answer (`generate_first_guidance()`) | answer relevance, correctness vs a reference answer, groundedness, judged by a second LLM; judge checked against hand labels | yes |
+| `run_eval_report()` | all of the above | one table per stage, vs the previous run; names the first stage that got worse | — |
+
+Reference numbers today (Docker, seed `b55aab62c421`, no LLM): tickets after search recall@3 100%, hit@1 97.1%, MRR 0.985; after the reranker hit@1 100%, MRR 1.000 (it fixes `bench-q2`); playbooks hit@1 82.6%, MRR 0.909.
+
+### Gaps and what's planned
+
+- **Section 2 answers are not scored.** Plan (tracker E-022): the triad judges from `rag-triad-judges` as a LangSmith evaluator on the golden queries, with correctness, so the assistant gets an end-to-end score.
+- **Paraphrase questions through this pipeline**: run the 39 `paraphrase-retrieval` questions through `run_retrieval_and_gate()` (own schema, e.g. `eval_paraphrase`), scored per question style; planned after refactor step 3.
+- Follow-up answers and web-search answers: no quality eval yet; only their mechanics are unit-tested.
+
 ## 2. Lessons from running these evals
 
 - **Pin everything that affects results.** Record the model actually used, the prompt version, and the backend. In this repo the Gemini fallback chain used to let a run silently switch models when a rate limit hit: on 2026-12-04, two Docker/Pinecone runs were half answered by `gemini-3.5-flash` instead of `gemini-3.5-flash-lite`, and their playbook attach rate dropped to 50% and 74% (vs 84–90% on flash-lite). That looked like LLM randomness but was a model switch. The eval now pins `GEMINI_MODEL` (default `gemini-3.5-flash-lite`) and records it as `llm_model` in the results.

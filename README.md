@@ -93,7 +93,7 @@ flowchart TD
    - `relevant_standard_id`: picks the one candidate playbook whose own text names the symptom's category, or none. It judges by the categories a playbook lists, not by general relatedness.
    - `relevant_jira_ids`: drops Jira tickets that matched by similarity but don't fit the symptom.
 3. **Two separate sections, never blended:**
-   - **Section 1, internal references:** the gate-approved playbook and tickets printed as stored (ID, title, link, metadata and the excerpt verbatim). The LLM does not rewrite them, so an obsolete runbook looks obsolete. It also warns about tickets that are still open and records not updated for about two years (`STALE_AFTER_DAYS`). If nothing matched, it says `No matching ticket or runbook found.`
+   - **Section 1, internal references:** the gate-approved playbook and tickets printed as stored (ID, title, link, metadata and the excerpt verbatim). The LLM does not rewrite them, so an obsolete runbook looks obsolete. It also warns about tickets that are still open and records not updated for about two years (`display.stale_after_days`). If nothing matched, it says `No matching ticket or runbook found.`
    - **Section 2, AI guidance:** a separate LLM call that receives the symptom only, with no internal documents, labelled as general knowledge that is not verified against internal sources. The two views are independent, so you can compare them.
 4. **Section 3, follow-up conversation:** the incident stays open. Ask follow-up questions (the AI keeps the conversation), or use a command:
 
@@ -303,6 +303,10 @@ RUN_EVALS=1 pytest -s               # Gate eval (add LLM_PROVIDER=claude or EVAL
 
 tail -f gemini_telemetry.log        # LLM/embedding telemetry (kept off stdout)
 ```
+
+### Settings
+
+Behaviour settings (backend, LLM provider, retrieval sizes, engine filter, reranker, gate implementation, web search, staleness, history length) live in [`config/default.yaml`](config/default.yaml). Override them with the environment variables below or on the command line (`--set section.key=value`). Secrets and connection details stay in `.env`.
 
 ### Environment Variables
 

@@ -65,7 +65,9 @@ def test_source_rows_cover_every_ticket_and_playbook():
 
 
 def test_postgres_tables_live_in_their_own_schema():
-    from vectordb_rag_troubleshooting import DB_SCHEMA, TICKETS_TABLE, to_pg_table_name
+    from config import load_config
+    from vectordb_rag_troubleshooting import to_pg_table_name
 
-    assert DB_SCHEMA != "public"     # never share tables with v1 (public.dba_*)
-    assert to_pg_table_name(TICKETS_TABLE) == f"{DB_SCHEMA}.kb_tickets"
+    store = load_config(environ={}).store
+    assert store.schema_name != "public"     # never share tables with v1 (public.dba_*)
+    assert to_pg_table_name(store.tickets_table, store.schema_name) == "knowledge.kb_tickets"

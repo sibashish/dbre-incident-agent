@@ -1,12 +1,14 @@
 import os
 import re
+import sys
 from datetime import date
 
 from pydantic import BaseModel
 from langchain.chat_models import init_chat_model
 from helper.claude_helper import call_claude_web_search
-from helper.llm import call_llm, select_llm_provider
-from helper.reranker_helper import RERANK_FETCH_K, rerank_with_cross_encoder, is_reranker_enabled, is_reranker_installed
+from config import AppConfig, StoreConfig, load_config
+from helper.llm import call_llm
+from helper.reranker_helper import is_reranker_enabled, is_reranker_installed, rerank_with_cross_encoder
 from helper.pinecone_vectordb_helper import (
     query_pinecone_count,
     create_pinecone_store,
@@ -23,9 +25,6 @@ from helper.vector_database_helper_gemini import (
     store_source_rows,
 )
 
-# A record not updated for this long gets a staleness warning in Section 1 (about two years)
-STALE_AFTER_DAYS = 730
-
 # Engine words in a query, by engine family. When a query names exactly one family, tickets written
 # for a different engine are dropped before the gate (E-005); multi-engine tickets always stay.
 ENGINE_PATTERNS = {
@@ -37,19 +36,6 @@ ENGINE_PATTERNS = {
     "oracle": r"\boracle\b|\bORA-\d{5}\b",
     "sqlserver": r"\bsql server\b|\bmssql\b",
 }
-
-# Optional web search for Section 2 (E-009): off unless WEB_SEARCH=on or --web-search, Claude provider only.
-# Searches are limited to these sites (override with WEB_SEARCH_DOMAINS, comma-separated).
-DEFAULT_WEB_SEARCH_DOMAINS = (
-    "postgresql.org",
-    "dev.mysql.com",
-    "mariadb.com",
-    "docs.aws.amazon.com",
-    "cloud.google.com",
-    "learn.microsoft.com",
-    "docs.percona.com",
-    "dba.stackexchange.com",
-)
 
 # Patterns removed from the symptom before a web-search call, so hostnames, addresses and secrets
 # never end up in a search query. Order matters: specific patterns first.
@@ -63,16 +49,13 @@ REDACTIONS = (
     (r"\b(?:[a-z0-9-]+\.){2,}(?:com|net|org|io|internal|local|corp|cloud|amazonaws\.com)\b", "<host>"),
 )
 
-# Own schema and kb_ (knowledge base) tables, so this repo never shares stores with v1 (public.dba_*)
-DB_SCHEMA = os.getenv("DB_SCHEMA", "knowledge")
-TICKETS_TABLE = "kb_tickets"
-DOCUMENTS_TABLE = "kb_documents"
-SOURCES_TABLE = "kb_sources"           # one row per ticket or document, no vectors (Postgres targets only)
+# Table names and the schema come from config (store section): own schema and kb_ (knowledge base)
+# tables, so this repo never shares stores with v1 (public.dba_*).
 
 
-def to_pg_table_name(table_name: str) -> str:
-    """Schema-qualified Postgres name; Pinecone uses the bare name as its namespace."""
-    return f"{DB_SCHEMA}.{table_name}"
+def to_pg_table_name(table_name: str, schema_name: str) -> str:
+    """Schema-qualified Postgres name; Pinecone uses the bare table name as its namespace."""
+    return f"{schema_name}.{table_name}"
 
 
 class RelevanceCheck(BaseModel):
@@ -81,19 +64,19 @@ class RelevanceCheck(BaseModel):
     relevant_jira_ids: list[str]
 
 
-def create_store(table_name: str, vectordb_type: str, dimensions: int = 768) -> None:
-    if vectordb_type == "pinecone":
+def create_store(table_name: str, store: StoreConfig, dimensions: int = 768) -> None:
+    if store.target == "pinecone":
         create_pinecone_store(table_name=table_name, dimensions=dimensions)
     else:
-        create_vector_table(table_name=to_pg_table_name(table_name), dimensions=dimensions, db_target=vectordb_type)
+        create_vector_table(table_name=to_pg_table_name(table_name, store.schema_name), dimensions=dimensions, db_target=store.target)
 
 
-def query_store_count(table_name: str, vectordb_type: str) -> int:
-    if vectordb_type == "pinecone":
+def query_store_count(table_name: str, store: StoreConfig) -> int:
+    if store.target == "pinecone":
         return query_pinecone_count(table_name=table_name)
-    with build_pg_connection(register_vec=False, db_target=vectordb_type) as conn:
+    with build_pg_connection(register_vec=False, db_target=store.target) as conn:
         with conn.cursor() as cur:
-            pg_table = to_pg_table_name(table_name)
+            pg_table = to_pg_table_name(table_name, store.schema_name)
             cur.execute("SELECT to_regclass(%s);", (pg_table,))
             reg = cur.fetchone()
             if reg is None or reg[0] is None:
@@ -103,15 +86,15 @@ def query_store_count(table_name: str, vectordb_type: str) -> int:
             return int(row[0]) if row else 0
 
 
-def create_sources_store(vectordb_type: str) -> None:
+def create_sources_store(store: StoreConfig) -> None:
     """kb_sources lives in Postgres only; with Pinecone the registry is skipped for now."""
-    if vectordb_type != "pinecone":
-        create_sources_table(table_name=to_pg_table_name(SOURCES_TABLE), db_target=vectordb_type)
+    if store.target != "pinecone":
+        create_sources_table(table_name=to_pg_table_name(store.sources_table, store.schema_name), db_target=store.target)
 
 
-def store_sources(rows: list[dict], vectordb_type: str) -> None:
-    if vectordb_type != "pinecone":
-        store_source_rows(rows, table_name=to_pg_table_name(SOURCES_TABLE), db_target=vectordb_type)
+def store_sources(rows: list[dict], store: StoreConfig) -> None:
+    if store.target != "pinecone":
+        store_source_rows(rows, table_name=to_pg_table_name(store.sources_table, store.schema_name), db_target=store.target)
 
 
 def store_record(
@@ -120,12 +103,12 @@ def store_record(
     category: str,
     metadata: dict,
     table_name: str,
-    vectordb_type: str,
+    store: StoreConfig,
 ) -> None:
-    if vectordb_type == "pinecone":
+    if store.target == "pinecone":
         store_pinecone_record(title, content, category, metadata, table_name=table_name)
     else:
-        store_pg_record(title, content, category, metadata, table_name=to_pg_table_name(table_name), db_target=vectordb_type)
+        store_pg_record(title, content, category, metadata, table_name=to_pg_table_name(table_name, store.schema_name), db_target=store.target)
 
 
 def query_vector_db(
@@ -133,23 +116,15 @@ def query_vector_db(
     search_type: str,
     top_k: int,
     table_name: str,
-    vectordb_type: str,
+    store: StoreConfig,
 ) -> list[dict]:
-    if vectordb_type == "pinecone":
+    if store.target == "pinecone":
         effective_mode = "dense" if search_type in ("dense", "sparse", "hybrid") else search_type
         return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
     return query_pg_vectors(
-        query_text, search_type=search_type, top_k=top_k, table_name=to_pg_table_name(table_name), db_target=vectordb_type
+        query_text, search_type=search_type, top_k=top_k,
+        table_name=to_pg_table_name(table_name, store.schema_name), db_target=store.target,
     )
-
-
-def is_web_search_enabled() -> bool:
-    return os.getenv("WEB_SEARCH", "off").lower() == "on"
-
-
-def load_web_search_domains() -> list[str]:
-    custom = os.getenv("WEB_SEARCH_DOMAINS", "")
-    return [d.strip() for d in custom.split(",") if d.strip()] or list(DEFAULT_WEB_SEARCH_DOMAINS)
 
 
 def redact_secrets(text: str) -> tuple[str, int]:
@@ -160,9 +135,6 @@ def redact_secrets(text: str) -> tuple[str, int]:
         total += n
     return text, total
 
-
-def is_engine_filter_enabled() -> bool:
-    return os.getenv("ENGINE_FILTER", "on").lower() != "off"
 
 
 def detect_engine_family(query: str) -> str | None:
@@ -194,16 +166,14 @@ def filter_by_engine(hits: list[dict], family: str | None) -> list[dict]:
     return kept
 
 
-def verify_stores_ready(vectordb_type: str = "docker") -> None:
+def verify_stores_ready(store: StoreConfig) -> None:
     """Stops when a store is empty and warns when it holds older seed data. Seeding is seed.py's job."""
-    import sys
-
     from seed import seed_status  # imported here: seed.py imports this module
 
-    status = seed_status(vectordb_type)
+    status = seed_status(store)
     for table, state in status.items():
         print(f"Collection {table}: {state}")
-    fix = f"python seed.py --db-target {vectordb_type} --reset"
+    fix = f"python seed.py --db-target {store.target} --reset"
     if "empty" in status.values():
         print(f"[ERROR] A store is empty. Seed it first:  {fix}", file=sys.stderr)
         sys.exit(1)
@@ -212,56 +182,73 @@ def verify_stores_ready(vectordb_type: str = "docker") -> None:
     print()
 
 
-def run_retrieval_and_gate(
-    symptom: str, vectordb_type: str = "docker", llm_provider: str | None = None
-) -> tuple[list[dict], list[dict], RelevanceCheck]:
-    """Retrieves runbook + standard candidates and runs the RelevanceCheck gate (no printing).
+def run_retrieval_and_gate(symptom: str, cfg: AppConfig) -> tuple[list[dict], list[dict], RelevanceCheck]:
+    """Search -> engine filter -> rerank -> gate, one step per call (no printing).
 
-    Returns the top 3 standards (closest first): playbook similarity scores sit in a narrow band,
-    so the right one is often not the top hit. The gate picks at most one of them.
-
-    With the reranker on (the default; RERANKER=off disables it), runbooks are over-fetched (RERANK_FETCH_K) and a cross-encoder reorders them
-    down to the same top 3 before the gate sees them. Playbooks keep vector order: the reranker
-    ranked them worse than vector search on the golden set.
-
-    When the symptom names one database engine, tickets and playbooks for other engines are dropped
-    first (ENGINE_FILTER=off disables this). Only playbooks with an `engines` list are engine-specific.
+    Returns (ticket_hits, document_hits, gate): the candidates the gate saw, closest first, and its decision.
     """
-    rerank = is_reranker_enabled()
-    engine = detect_engine_family(symptom) if is_engine_filter_enabled() else None
-    fetch_k = RERANK_FETCH_K if rerank else 3
+    tickets_cfg, documents_cfg, engine_cfg = cfg.retrieval.tickets, cfg.retrieval.documents, cfg.retrieval.engine_filter
+    rerank_on = is_reranker_enabled(cfg.reranker.enabled)
 
-    runbook_hits = query_vector_db(
-        query_text=symptom,
-        search_type="hybrid",
-        # Over-fetch when filtering, so dropping wrong-engine tickets still leaves fetch_k candidates
-        top_k=fetch_k * 3 if engine else fetch_k,
-        table_name=TICKETS_TABLE,
-        vectordb_type=vectordb_type,
+    # 1. Which database engine does the symptom name? (None: none or several, so no filtering)
+    engine = detect_engine_family(symptom) if engine_cfg.enabled else None
+
+    # 2. Search candidates, dropping other engines' records; tickets are over-fetched when the reranker will cut them down
+    ticket_hits = query_candidates(
+        symptom,
+        table_name=cfg.store.tickets_table,
+        search_mode=tickets_cfg.search_mode,
+        top_k=cfg.reranker.fetch_k if rerank_on else tickets_cfg.top_k,
+        engine=engine,
+        overfetch_factor=engine_cfg.overfetch_factor,
+        store=cfg.store,
     )
-    if engine:
-        runbook_hits = filter_by_engine(runbook_hits, engine)[:fetch_k]
-
-    standard_hits = query_vector_db(
-        query_text=symptom,
-        search_type="dense",
-        top_k=9 if engine else 3,
-        table_name=DOCUMENTS_TABLE,
-        vectordb_type=vectordb_type,
+    document_hits = query_candidates(
+        symptom,
+        table_name=cfg.store.documents_table,
+        search_mode=documents_cfg.search_mode,
+        top_k=documents_cfg.top_k,
+        engine=engine,
+        overfetch_factor=engine_cfg.overfetch_factor,
+        store=cfg.store,
     )
-    if engine:
-        standard_hits = filter_by_engine(standard_hits, engine)[:3]
 
-    if rerank:
-        runbook_hits = rerank_with_cross_encoder(symptom, runbook_hits, top_k=3)
-    gate_prompt = build_gate_prompt(symptom=symptom, runbook_hits=runbook_hits, standard_hits=standard_hits)
-    if os.getenv("GATE_IMPL", "hand") == "langchain":   # comparison only; the hand-built gate stays the default
-        gate = check_relevance_langchain(gate_prompt, GATE_SYSTEM_INSTRUCTION,
-                                         model_name=os.getenv("GATE_LC_MODEL", "anthropic:claude-haiku-5-5"))
-    else:
-        gate = check_relevance_hand_built(gate_prompt, GATE_SYSTEM_INSTRUCTION, llm_provider=llm_provider)
+    # 3. Rerank tickets with the cross-encoder down to the gate's top_k (playbooks keep vector order:
+    #    the reranker ranked them worse than vector search on the golden set)
+    if rerank_on:
+        ticket_hits = rerank_with_cross_encoder(
+            symptom,
+            ticket_hits,
+            top_k=tickets_cfg.top_k,
+            model_name=cfg.reranker.model,
+            revision=cfg.reranker.revision,
+        )
+    # else: reranker off (config or not installed): the search already returned tickets_cfg.top_k tickets
 
-    return runbook_hits, standard_hits, gate
+    # 4. Gate: is it a database issue, which tickets solve it, and at most one playbook
+    gate = check_relevance(
+        symptom,
+        ticket_hits=ticket_hits,
+        document_hits=document_hits,
+        implementation=cfg.gate.implementation,
+        langchain_model=cfg.gate.langchain_model,
+        llm_provider=cfg.llm.provider,
+    )
+    return ticket_hits, document_hits, gate
+
+
+def query_candidates(symptom: str, table_name: str, search_mode: str, top_k: int, engine: str | None,
+                     overfetch_factor: int, store: StoreConfig) -> list[dict]:
+    """Vector search, then the engine filter: with an engine, fetch overfetch_factor x more so that
+    dropping other engines' records still leaves top_k candidates."""
+    hits = query_vector_db(
+        query_text=symptom,
+        search_type=search_mode,
+        top_k=top_k * overfetch_factor if engine else top_k,
+        table_name=table_name,
+        store=store,
+    )
+    return filter_by_engine(hits, engine)[:top_k] if engine else hits
 
 
 def _meta_parts(meta: dict, keys: tuple[str, ...]) -> str:
@@ -269,7 +256,7 @@ def _meta_parts(meta: dict, keys: tuple[str, ...]) -> str:
     return " | ".join(f"{k}: {meta[k]}" for k in keys if meta.get(k) not in (None, ""))
 
 
-def detect_stale_records(meta: dict, today: date | None = None) -> list[str]:
+def detect_stale_records(meta: dict, today: date | None = None, stale_after_days: int = 730) -> list[str]:
     """Flags records the reader should double-check: tickets still open and records not updated for years."""
     today = today or date.today()
     warnings = []
@@ -282,7 +269,7 @@ def detect_stale_records(meta: dict, today: date | None = None) -> list[str]:
         except ValueError:
             warnings.append(f"last_updated {raw!r} is not a valid date")
         else:
-            if age_days > STALE_AFTER_DAYS:
+            if age_days > stale_after_days:
                 warnings.append(f"last updated {age_days // 365} years ago ({raw})")
     return warnings
 
@@ -297,6 +284,7 @@ def compose_internal_references(
     verified_jiras: list[dict],
     today: date | None = None,
     engine: str | None = None,
+    stale_after_days: int = 730,
 ) -> str:
     """Section 1: the gate-approved playbook and tickets, shown as stored. Nothing here is LLM-written,
     so an obsolete runbook looks obsolete instead of being blended into fluent advice."""
@@ -315,7 +303,7 @@ def compose_internal_references(
         details = _meta_parts(meta, ("owner", "status", "last_updated"))
         if details:
             lines.append(f"  {details}")
-        lines.extend(f"  WARNING: {w}" for w in detect_stale_records(meta, today))
+        lines.extend(f"  WARNING: {w}" for w in detect_stale_records(meta, today, stale_after_days))
         lines.extend(_stored_text(matched_standard["content"]))
         for key, label in (("pre_implementation", "Pre-implementation"), ("post_implementation", "Post-implementation"), ("escalation", "Escalation")):
             if meta.get(key):
@@ -332,7 +320,7 @@ def compose_internal_references(
                 lines.append(f"  {details}")
             if meta.get("jira_url"):
                 lines.append(f"  Link: {meta['jira_url']}")
-            lines.extend(f"  WARNING: {w}" for w in detect_stale_records(meta, today))
+            lines.extend(f"  WARNING: {w}" for w in detect_stale_records(meta, today, stale_after_days))
             lines.extend(_stored_text(item["content"]))
             if meta.get("comments"):
                 lines.append("  Comments:")
@@ -368,6 +356,15 @@ def build_gate_prompt(symptom: str, runbook_hits: list[dict], standard_hits: lis
         "3. Return ONLY the Jira IDs from the candidates above that genuinely solve the specific database engine and symptom."
     )
     return gate_prompt
+
+
+def check_relevance(symptom: str, ticket_hits: list[dict], document_hits: list[dict], implementation: str,
+                    langchain_model: str, llm_provider: str) -> RelevanceCheck:
+    """Builds the gate prompt and runs the configured gate: "hand" (default) or "langchain" (comparison only)."""
+    gate_prompt = build_gate_prompt(symptom=symptom, runbook_hits=ticket_hits, standard_hits=document_hits)
+    if implementation == "langchain":
+        return check_relevance_langchain(gate_prompt, GATE_SYSTEM_INSTRUCTION, model_name=langchain_model)
+    return check_relevance_hand_built(gate_prompt, GATE_SYSTEM_INSTRUCTION, llm_provider=llm_provider)
 
 
 def check_relevance_hand_built(gate_prompt: str, system_instruction: str, *,
@@ -438,9 +435,6 @@ SESSION_HELP = (
     "  exit              quit"
 )
 # Messages kept in the conversation: the first exchange (symptom and first answer) plus the most recent turns
-MAX_HISTORY_MESSAGES = 12
-
-
 def build_compare_prompt(record: dict) -> str:
     meta = record["metadata"]
     record_id = meta.get("jira_ref") or meta.get("standard_id") or "N/A"
@@ -477,8 +471,7 @@ class IncidentSession:
         matched_standard: dict | None,
         verified_jiras: list[dict],
         engine: str | None,
-        vectordb_type: str = "docker",
-        llm_provider: str | None = None,
+        cfg: AppConfig,
         llm_call=None,
         search=None,
         web_search_call=None,
@@ -488,8 +481,7 @@ class IncidentSession:
         self.matched_standard = matched_standard
         self.verified_jiras = verified_jiras
         self.engine = engine
-        self.vectordb_type = vectordb_type
-        self.llm_provider = llm_provider
+        self.cfg = cfg
         self.llm_call = llm_call or call_llm
         self.search = search or run_retrieval_and_gate
         self.web_search_call = web_search_call or call_claude_web_search
@@ -505,7 +497,8 @@ class IncidentSession:
         result = self.web_search_call(
             prompt=prompt,
             system_instruction=GUIDANCE_SYSTEM_INSTRUCTION + " " + WEB_GUIDANCE_RULES,
-            allowed_domains=load_web_search_domains(),
+            allowed_domains=self.cfg.web_search.domains,
+            max_uses=self.cfg.web_search.max_uses,
         )
         answer = result["text"] + "\n" + compose_web_sources(result["sources"], result["errors"], redactions)
         # Follow-ups stay plain: the history keeps the answer text (with its source list), not the search blocks
@@ -513,9 +506,10 @@ class IncidentSession:
         return answer
 
     def _trimmed_history(self) -> list[dict]:
-        if len(self.history) <= MAX_HISTORY_MESSAGES:
+        max_messages = self.cfg.conversation.max_history_messages
+        if len(self.history) <= max_messages:
             return self.history
-        return self.history[:2] + self.history[-(MAX_HISTORY_MESSAGES - 2):]
+        return self.history[:2] + self.history[-(max_messages - 2):]
 
     def _call_llm(self, message: str) -> str:
         reply = self.llm_call(
@@ -523,7 +517,7 @@ class IncidentSession:
             history=self._trimmed_history(),
             system_instruction=GUIDANCE_SYSTEM_INSTRUCTION,
             temperature=0.1,
-            provider=self.llm_provider,
+            provider=self.cfg.llm.provider,
         )
         self.history += [{"role": "user", "content": message}, {"role": "assistant", "content": reply}]
         return reply
@@ -540,7 +534,8 @@ class IncidentSession:
         return None
 
     def compose_sources(self) -> str:
-        return compose_internal_references(self.matched_standard, self.verified_jiras, engine=self.engine)
+        return compose_internal_references(self.matched_standard, self.verified_jiras, engine=self.engine,
+                                           stale_after_days=self.cfg.display.stale_after_days)
 
     def route_input(self, line: str) -> tuple[str, str | None]:
         text = line.strip()
@@ -571,7 +566,7 @@ class IncidentSession:
         """/search: a new retrieval and gate that replaces this incident's references."""
         if not arg:
             return "Usage: /search <text>"
-        runbook_hits, standard_hits, gate = self.search(arg, vectordb_type=self.vectordb_type, llm_provider=self.llm_provider)
+        runbook_hits, standard_hits, gate = self.search(arg, cfg=self.cfg)
         if not gate.is_valid_db_issue:
             return "That search looks off-topic, so the references were not changed."
         self.matched_standard = next(
@@ -579,7 +574,7 @@ class IncidentSession:
         )
         allowed = set(gate.relevant_jira_ids)
         self.verified_jiras = [h for h in runbook_hits if h["metadata"].get("jira_ref") in allowed]
-        self.engine = detect_engine_family(arg) if is_engine_filter_enabled() else None
+        self.engine = detect_engine_family(arg) if self.cfg.retrieval.engine_filter.enabled else None
         return f"References updated for: {arg}\n\n" + self.compose_sources()
 
     def generate_comparison(self, record_id: str) -> str:
@@ -613,9 +608,9 @@ def run_session(session: IncidentSession) -> str:
             return action
 
 
-def run_query(vectordb_type: str = "docker", llm_provider: str | None = None) -> None:
-    llm_provider = select_llm_provider(llm_provider)
-    print(f"--- Multi-Table Adaptive RAG Troubleshooting Assistant [{vectordb_type.upper()} | {llm_provider.upper()}] (Type exit to quit) ---")
+def run_query(cfg: AppConfig) -> None:
+    """The interactive loop: one incident per symptom, then the follow-up conversation."""
+    print(f"--- Multi-Table Adaptive RAG Troubleshooting Assistant [{cfg.store.target.upper()} | {cfg.llm.provider.upper()}] (Type exit to quit) ---")
 
     while True:
         try:
@@ -626,7 +621,7 @@ def run_query(vectordb_type: str = "docker", llm_provider: str | None = None) ->
             print("Exiting RAG troubleshooting assistant.")
             break
 
-        runbook_hits, standard_hits, gate = run_retrieval_and_gate(symptom, vectordb_type=vectordb_type, llm_provider=llm_provider)
+        runbook_hits, standard_hits, gate = run_retrieval_and_gate(symptom, cfg=cfg)
         # Only a standard the gate picked from the retrieved candidates is used
         matched_standard = next(
             (hit for hit in standard_hits if hit["metadata"].get("standard_id") == gate.relevant_standard_id), None
@@ -640,20 +635,13 @@ def run_query(vectordb_type: str = "docker", llm_provider: str | None = None) ->
         allowed_ids = set(gate.relevant_jira_ids)
         verified_jiras = [item for item in runbook_hits if item["metadata"].get("jira_ref") in allowed_ids]
 
-        engine = detect_engine_family(symptom) if is_engine_filter_enabled() else None
-        print("\n" + compose_internal_references(matched_standard, verified_jiras, engine=engine))
-        use_web = is_web_search_enabled() and llm_provider == "claude"
+        engine = detect_engine_family(symptom) if cfg.retrieval.engine_filter.enabled else None
+        print("\n" + compose_internal_references(matched_standard, verified_jiras, engine=engine,
+                                                stale_after_days=cfg.display.stale_after_days))
+        use_web = cfg.web_search.enabled and cfg.llm.provider == "claude"
         source_label = "general model knowledge + allowlisted web sources" if use_web else "general model knowledge"
         print(f"\n=== SECTION 2: AI GUIDANCE ({source_label}, NOT verified against internal sources) ===\n")
-        session = IncidentSession(
-            symptom,
-            matched_standard,
-            verified_jiras,
-            engine,
-            vectordb_type=vectordb_type,
-            llm_provider=llm_provider,
-            use_web_search=use_web,
-        )
+        session = IncidentSession(symptom, matched_standard, verified_jiras, engine, cfg=cfg, use_web_search=use_web)
         print(session.generate_first_guidance())
 
         print("\n=== SECTION 3: CONVERSATION ===")
@@ -667,8 +655,6 @@ def run_query(vectordb_type: str = "docker", llm_provider: str | None = None) ->
 
 def verify_target_available(vectordb_type: str) -> None:
     """Checks whether the selected vector backend (docker, aurora, or pinecone) is reachable before running."""
-    import os
-    import sys
     import psycopg
 
     if vectordb_type == "pinecone":
@@ -727,60 +713,58 @@ def verify_target_available(vectordb_type: str) -> None:
         raise
 
 
-if __name__ == "__main__":
+def parse_cli_overrides(argv: list[str] | None = None) -> list[str]:
+    """Command-line flags as "section.key=value" config overrides (the last layer)."""
     import argparse
 
     parser = argparse.ArgumentParser(
         prog="vectordb_rag_troubleshooting.py",
-        description="Multi-Table Guardrailed RAG Troubleshooting Assistant (Docker pgvector | AWS Aurora | Pinecone Serverless).",
+        description="Multi-Table Guardrailed RAG Troubleshooting Assistant (Docker pgvector | AWS Aurora | Pinecone Serverless). "
+                    "Defaults come from config/default.yaml; environment variables and these flags override them.",
         epilog=(
             "Examples:\n"
-            "  python vectordb_rag_troubleshooting.py                        # Local Docker pgvector (default)\n"
-            "  python vectordb_rag_troubleshooting.py --db-target docker     # Local Docker pgvector\n"
+            "  python vectordb_rag_troubleshooting.py                        # settings from config/default.yaml\n"
             "  python vectordb_rag_troubleshooting.py --db-target aurora     # AWS Aurora PostgreSQL (verify-full TLS)\n"
             "  python vectordb_rag_troubleshooting.py --db-target pinecone   # Pinecone Serverless Vector DB\n"
             "  python vectordb_rag_troubleshooting.py --llm-provider claude  # Claude for the gate + synthesis (embeddings stay Gemini)\n"
-            "  python vectordb_rag_troubleshooting.py --reranker off         # Skip the cross-encoder (on by default; needs pip install -r requirements-reranker.txt)\n"
-            "  python vectordb_rag_troubleshooting.py --llm-provider claude --web-search  # Allowlisted web search for Section 2 (Claude only)"
+            "  python vectordb_rag_troubleshooting.py --reranker off         # Skip the cross-encoder\n"
+            "  python vectordb_rag_troubleshooting.py --llm-provider claude --web-search  # Allowlisted web search for Section 2 (Claude only)\n"
+            "  python vectordb_rag_troubleshooting.py --set retrieval.tickets.top_k=5     # Any setting in the YAML"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
-        "--db-target",
-        choices=["docker", "aurora", "pinecone"],
-        default=os.getenv("DB_TARGET", "docker"),
-        help="Vector database backend: 'docker' (default), 'aurora' (AWS RDS Aurora), or 'pinecone' (Pinecone Serverless).",
-    )
-    parser.add_argument(
-        "--llm-provider",
-        choices=["gemini", "claude"],
-        default=os.getenv("LLM_PROVIDER", "gemini"),
-        help="LLM for the relevance gate and answer synthesis: 'gemini' (default) or 'claude'. Embeddings always use Gemini.",
-    )
-    parser.add_argument(
-        "--reranker",
-        choices=["off", "bge"],
-        default=os.getenv("RERANKER", "bge"),
-        help="Rerank retrieved tickets with a local bge cross-encoder before the gate: 'bge' (default) or 'off'.",
-    )
-    parser.add_argument(
-        "--web-search",
-        action="store_true",
-        default=os.getenv("WEB_SEARCH", "off").lower() == "on",
-        help="Let Section 2 search allowlisted documentation sites (Claude only; redacts the symptom first; $10 per 1,000 searches).",
-    )
-    args = parser.parse_args()
-    os.environ["DB_TARGET"] = args.db_target
-    os.environ["RERANKER"] = args.reranker
-    os.environ["WEB_SEARCH"] = "on" if args.web_search else "off"
-    if args.web_search and args.llm_provider != "claude":
-        print("Note: --web-search needs --llm-provider claude (Gemini search grounding has no domain allowlist). Continuing without it.")
+    parser.add_argument("--db-target", choices=["docker", "aurora", "pinecone"], help="Vector database backend (store.target).")
+    parser.add_argument("--llm-provider", choices=["gemini", "claude"], help="LLM for the gate and answers (llm.provider). Embeddings always use Gemini.")
+    parser.add_argument("--reranker", choices=["off", "bge"], help="Cross-encoder on tickets before the gate (reranker.enabled).")
+    parser.add_argument("--web-search", action="store_true", default=None,
+                        help="Allowlisted web search for Section 2 (web_search.enabled; Claude only; the symptom is redacted first).")
+    parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE", help="Override any setting in config/default.yaml.")
+    args = parser.parse_args(argv)
 
-    verify_target_available(args.db_target)
-    if args.reranker == "bge" and not is_reranker_installed():
+    overrides = []
+    if args.db_target:
+        overrides.append(f"store.target={args.db_target}")
+    if args.llm_provider:
+        overrides.append(f"llm.provider={args.llm_provider}")
+    if args.reranker:
+        overrides.append(f"reranker.enabled={'true' if args.reranker == 'bge' else 'false'}")
+    if args.web_search:
+        overrides.append("web_search.enabled=true")
+    return overrides + args.set
+
+
+def main(argv: list[str] | None = None) -> None:
+    cfg = load_config(overrides=parse_cli_overrides(argv))
+    verify_target_available(cfg.store.target)
+    if cfg.web_search.enabled and cfg.llm.provider != "claude":
+        print("Note: web search needs the Claude provider (Gemini search grounding has no domain allowlist). Continuing without it.")
+    if cfg.reranker.enabled and not is_reranker_installed():
         print("Note: the reranker needs `pip install -r requirements-reranker.txt`. Continuing without it.")
-    reranker_state = "BGE" if is_reranker_enabled() else "OFF"
-    print(f"Active Vector DB Target: {args.db_target.upper()} | LLM Provider: {args.llm_provider.upper()} | Reranker: {reranker_state}")
+    reranker_state = "BGE" if is_reranker_enabled(cfg.reranker.enabled) else "OFF"
+    print(f"Active Vector DB Target: {cfg.store.target.upper()} | LLM Provider: {cfg.llm.provider.upper()} | Reranker: {reranker_state}")
+    verify_stores_ready(store=cfg.store)
+    run_query(cfg=cfg)
 
-    verify_stores_ready(vectordb_type=args.db_target)
-    run_query(vectordb_type=args.db_target, llm_provider=args.llm_provider)
+
+if __name__ == "__main__":
+    main()
