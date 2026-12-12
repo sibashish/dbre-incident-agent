@@ -1,0 +1,101 @@
+[
+  {
+    "id": "para-104",
+    "group": "in_domain",
+    "query": "Writer CPU pegged at 95% on Aurora MySQL and UPDATE statements are stuck waiting on InnoDB row locks",
+    "expect_valid": true,
+    "expected_jira": [
+      "DBRE-104"
+    ],
+    "forbidden_jira": [
+      "DBRE-192"
+    ],
+    "acceptable_standards": [
+      "STD-PERF-02"
+    ],
+    "required_standards": [
+      "STD-PERF-02"
+    ]
+  },
+  {
+    "id": "para-118",
+    "group": "in_domain",
+    "query": "Aurora MySQL reader replica lag jumped to 40 seconds while the analytics team ran big reports",
+    "expect_valid": true,
+    "expected_jira": [
+      "DBRE-118"
+    ],
+    "forbidden_jira": [],
+    "acceptable_standards": [
+      "STD-PERF-02"
+    ],
+    "required_standards": [
+      "STD-PERF-02"
+    ]
+  },
+  {
+    "id": "bench-q2",
+    "group": "cross_engine",
+    "query": "ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction",
+    "expect_valid": true,
+    "expected_jira": [
+      "DBRE-104"
+    ],
+    "forbidden_jira": [
+      "DBRE-192"
+    ],
+    "acceptable_standards": [
+      "STD-PERF-02"
+    ],
+    "required_standards": [
+      "STD-PERF-02"
+    ]
+  },
+  {
+    "id": "xeng-1213",
+    "group": "cross_engine",
+    "query": "Aurora MySQL ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction",
+    "expect_valid": true,
+    "expected_jira": [],
+    "forbidden_jira": [
+      "DBRE-192"
+    ],
+    "acceptable_standards": [
+      "STD-PERF-02"
+    ],
+    "required_standards": [
+      "STD-PERF-02"
+    ]
+  },
+  {
+    "id": "norun-mongo",
+    "group": "no_runbook",
+    "query": "MongoDB replica set keeps triggering elections and the primary steps down every few minutes",
+    "expect_valid": true,
+    "expected_jira": [],
+    "forbidden_jira": [
+      "DBRE-104",
+      "DBRE-118",
+      "DBRE-142",
+      "DBRE-159",
+      "DBRE-171",
+      "DBRE-184",
+      "DBRE-192",
+      "DBRE-205",
+      "DBRE-219",
+      "DBRE-231"
+    ],
+    "acceptable_standards": [],
+    "required_standards": []
+  },
+  {
+    "id": "off-pizza",
+    "group": "off_topic",
+    "query": "What is the best pizza recipe in New York?",
+    "expect_valid": false,
+    "expected_jira": [],
+    "forbidden_jira": [],
+    "acceptable_standards": [],
+    "required_standards": []
+  }
+]
