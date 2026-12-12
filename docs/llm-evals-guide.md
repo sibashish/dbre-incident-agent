@@ -235,9 +235,9 @@ How the golden eval scores two points of one run: `eval_run()` calls `run_retrie
 
 The golden eval measures stages 1–4 at two points inside one function. The plan (tracker E-027) splits them into **one eval per stage**, so a drop can be traced to the stage that caused it:
 
-| Eval (planned, `evals/stage_evals/`) | Stage it scores | Metrics | LLM? |
+| Eval (`evals/stage_evals/`) | Stage it scores | Metrics | LLM? |
 |---|---|---|---|
-| `eval_retrieval()` | search + engine filter (`query_candidates()`) | recall@k, hit@1, MRR, forbidden@1 (tickets and playbooks) | no |
+| `eval_retrieval()` **done 2026-12-11** (`retrieval_eval.py`; run `python -m evals.stage_evals.retrieval_eval`) | search + engine filter (`query_candidates()`) | recall@k, hit@1, MRR, forbidden@1 (tickets and playbooks) | no |
 | `eval_reranker()` | cross-encoder (`rerank_with_cross_encoder()`) | hit@1 and MRR before vs after, recall@9, cases fixed / broken, latency | no |
 | `eval_gate()` | Pydantic gate (`check_relevance()`) on fixed candidates | scope accuracy, ticket precision / recall, forbidden rate, no-runbook clean rate, playbook precision | yes |
 | `eval_final_answer()` | Section 2 answer (`generate_first_guidance()`) | answer relevance, correctness vs a reference answer, groundedness, judged by a second LLM; judge checked against hand labels | yes |
@@ -245,7 +245,7 @@ The golden eval measures stages 1–4 at two points inside one function. The pla
 
 Each eval is first written by hand as a learning exercise: the specs (inputs, metrics, function signatures, expected numbers) and a plain-language walkthrough of how the `eval_retrieval()` functions fit together (`load_golden_cases()` → `eval_retrieval()` calling `query_candidates()`, `to_ranked_ids()`, `score_ranking()` → `summarize_retrieval()` → `display_retrieval_report()`, tied together by `main()`) are kept in my private study notes (`eval-exercises.md`); the finished code lands in `evals/stage_evals/`.
 
-Reference numbers today (Docker, seed `b55aab62c421`, no LLM): tickets after search recall@3 100%, hit@1 97.1%, MRR 0.985; after the reranker hit@1 100%, MRR 1.000 (it fixes `bench-q2`); playbooks hit@1 82.6%, MRR 0.909.
+First result of `retrieval_eval.py` on the 61 cases (2026-12-11): tickets recall@3 100%, hit@1 97.1%, MRR 0.985; playbooks 100% / 82.6% / 0.909; forbidden ticket first 0% of 13; unit tests `tests/test_stage_evals.py` (5). Reference numbers today (Docker, seed `b55aab62c421`, no LLM): tickets after search recall@3 100%, hit@1 97.1%, MRR 0.985; after the reranker hit@1 100%, MRR 1.000 (it fixes `bench-q2`); playbooks hit@1 82.6%, MRR 0.909.
 
 ### Gaps and what's planned
 
