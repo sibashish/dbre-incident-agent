@@ -9,6 +9,7 @@ from typing import Type, TypeVar
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+import httpx2
 from pydantic import BaseModel
 
 load_dotenv()
@@ -53,7 +54,7 @@ DEFAULT_EMBEDDING_MODELS = [
     "gemini-embedding-001",
 ]
 
-# Seconds to wait before each retry on a rate limit (429) or server error (5xx)
+# Seconds to wait before each retry on a rate limit (429), server error (5xx) or timeout
 EMBEDDING_RETRY_DELAYS = (2, 5, 10, 20)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
@@ -71,6 +72,12 @@ _cache_conn: sqlite3.Connection | None = None
 DEFAULT_SYSTEM_ROLE = "You are a concise, accurate technical and analytical AI assistant."
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def is_transient_error(error: Exception) -> bool:
+    """Rate limits, server errors and timeouts usually pass, so the same model is worth retrying."""
+    # A timeout comes through as httpx2.TimeoutException (no status code): one slow answer used to end a whole eval run
+    return getattr(error, "code", None) in RETRYABLE_STATUS_CODES or isinstance(error, httpx2.TimeoutException)
 
 
 def call_gemini(
@@ -110,7 +117,7 @@ def call_gemini(
         config_kwargs["response_mime_type"] = "application/json"
         config_kwargs["response_schema"] = response_schema
 
-    # A pinned model has nothing to fall back to, so rate limits and server errors retry it instead
+    # A pinned model has nothing to fall back to, so rate limits, server errors and timeouts retry it instead
     retry_delays = PINNED_MODEL_RETRY_DELAYS if pinned_model else ()
 
     for idx, current_model in enumerate(models_to_try):
@@ -141,7 +148,7 @@ def call_gemini(
             except Exception as e:
                 elapsed_ms = (time.perf_counter() - start_time) * 1000
                 status_code = getattr(e, "code", None)
-                if status_code in RETRYABLE_STATUS_CODES and attempt < len(retry_delays):
+                if is_transient_error(e) and attempt < len(retry_delays):
                     delay = retry_delays[attempt]
                     logger.warning(
                         f"model={current_model} failed after {elapsed_ms:.0f}ms "
@@ -245,7 +252,7 @@ def embed_text(
         except Exception as e:
             elapsed_ms = (time.perf_counter() - start_time) * 1000
             status_code = getattr(e, "code", None)
-            if status_code not in RETRYABLE_STATUS_CODES or attempt == len(EMBEDDING_RETRY_DELAYS):
+            if not is_transient_error(e) or attempt == len(EMBEDDING_RETRY_DELAYS):
                 logger.error(f"embed_model={embedding_model} failed after {attempt + 1} attempt(s): {e}")
                 raise
 
