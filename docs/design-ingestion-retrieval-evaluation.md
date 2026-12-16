@@ -469,6 +469,29 @@ Rules first, in this order: a source label or space (Confluence label `runbook` 
 
 ---
 
+### 3.6 Customer variation: mapping, discovery and messy content
+
+The structured setup (an Incident work type with Severity, Engine, Root cause and Resolution fields, runbooks labelled `runbook`) is the best case. Real customers have their own workflows, field names and page trees, often with everything in one long description and the fix buried in a comment. Ingestion must work with what they have, so nothing about a customer's structure is hard-coded.
+
+**1. A per-tenant source mapping (config, not code).**
+
+| Our concept | What customers have | Mapping options |
+|---|---|---|
+| Which tickets | an incident project, or incidents mixed with other work | projects + work types, or any JQL filter |
+| Finished | custom workflows and status names | Jira's **status category** `Done` (exists in every workflow); optional extra status names |
+| Severity | Priority, a custom field, or nothing | field ID, `priority`, or none |
+| Engine | rarely a field | field ID, or inferred from the text (`detect_engine_family()`) |
+| Root cause, resolution | custom fields, or only description and comments | field IDs, or `description + comments` |
+| Runbooks | a dedicated space, a page tree, labels, or a title pattern | CQL include rules (`space`, `ancestor`, `label`, `title ~`) and exclude rules (`Template - *`, archived) |
+
+Custom field IDs differ on every site (`customfield_100xx`), so they are only ever read from this mapping.
+
+**2. Discovery at onboarding.** `tools/discover_sources.py` lists the tenant's projects, work types, fields (with dropdown options), statuses and categories, Confluence spaces and page trees, plus a few sample tickets and pages (`GET /rest/api/3/issue/createmeta/...`, `/wiki/api/v2/spaces`), and writes a proposed mapping file. The customer's admin confirms or edits it; nothing is ingested before that.
+
+**3. LLM normalisation for unstructured records.** When a mapped field is missing or empty, one cheap model call per changed record extracts a normalised record from the raw text and comments: `symptom`, `root_cause`, `resolution`, `engine`, `severity`, each marked as extracted or `not stated`, never guessed. The raw text and the source link are kept next to it, Section 1 shows the raw source verbatim as today, and extraction runs only when `content_hash` changes, so the cost is per change, not per question. Structured fields, when present, always win over extracted ones.
+
+**Proof:** the same incident written twice, once structured (fields filled) and once unstructured (a plain Task, everything in one description, the fix in a comment), plus one runbook page with no labels under a "Runbooks" parent page. Both tickets must be found by the same differently-worded questions, with the same engine and finished status (section 15).
+
 ## 4. Chunking and embedding (separate, source-independent)
 
 ```python
@@ -885,6 +908,8 @@ summary_model = build_chat_model(cfg.model_tiers[cfg.steps.grounded_summary.tier
 | Paging: `/more tickets` shows the next page in rank order, reserve items go through the gate when `gate_on_more` is on, the hint disappears when a section is exhausted; `/show tickets 8` overrides the YAML and CLI values for the session | unit, fake gate |
 | `kb-obsolete` label → excluded from retrieval; removed label → back; deletion → gone | unit + integration |
 | Chunker: neighbour and parent IDs consistent; `auto_merge` never exceeds `token_budget` | unit |
+| Source mapping: a structured and an unstructured version of the same incident both become records with the same engine, finished status and resolution; an unlabelled runbook under the mapped parent page is ingested, template pages are not | integration (Atlassian test site) + unit with recorded API responses |
+| LLM normalisation never invents a field: missing information comes back as `not stated` | unit, fixed rows |
 | Gate evals on `triage_golden.json` keep their thresholds | eval (`RUN_EVALS=1`) |
 | Triad evaluators: accuracy on the labelled rows per judge config | eval |
 | Groundedness checker catches an injected invented ticket ID or command | unit, fixed rows |
