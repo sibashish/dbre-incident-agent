@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 import httpx2
+from langsmith import traceable
 from pydantic import BaseModel
 
 load_dotenv()
@@ -80,6 +81,7 @@ def is_transient_error(error: Exception) -> bool:
     return getattr(error, "code", None) in RETRYABLE_STATUS_CODES or isinstance(error, httpx2.TimeoutException)
 
 
+@traceable(run_type="llm")
 def call_gemini(
     prompt: str,
     system_instruction: str = DEFAULT_SYSTEM_ROLE,
@@ -212,6 +214,7 @@ def _embedding_cache_put(key: str, model: str, vector: list[float]) -> None:
 
 
 # The following is for converting text to vector
+@traceable(run_type="embedding")
 def embed_text(
     text: str,
     dimensions: int = 768,

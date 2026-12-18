@@ -15,6 +15,8 @@ import logging
 import os
 import time
 
+from langsmith import traceable
+
 logger = logging.getLogger("reranker_helper")
 
 # Model, pinned revision and fetch size come from config/default.yaml (reranker section).
@@ -61,6 +63,7 @@ def _hit_text(hit: dict) -> str:
     return f"{title}. {hit['content']}"
 
 
+@traceable(run_type="chain")
 def rerank_with_cross_encoder(query: str, hits: list[dict], top_k: int, model_name: str, revision: str | None) -> list[dict]:
     """Scores each (query, hit) pair, adds 'rerank_score' (0-1), and returns the best top_k, best first."""
     if not hits:

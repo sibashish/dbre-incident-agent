@@ -5,6 +5,7 @@ from datetime import date
 
 from pydantic import BaseModel
 from langchain.chat_models import init_chat_model
+from langsmith import traceable
 from helper.claude_helper import call_claude_web_search
 from config import AppConfig, StoreConfig, load_config
 from helper.llm import call_llm
@@ -182,6 +183,7 @@ def verify_stores_ready(store: StoreConfig) -> None:
     print()
 
 
+@traceable(run_type="chain")
 def run_retrieval_and_gate(symptom: str, cfg: AppConfig) -> tuple[list[dict], list[dict], RelevanceCheck]:
     """Search -> engine filter -> rerank -> gate, one step per call (no printing).
 
@@ -237,6 +239,7 @@ def run_retrieval_and_gate(symptom: str, cfg: AppConfig) -> tuple[list[dict], li
     return ticket_hits, document_hits, gate
 
 
+@traceable(run_type="retriever")
 def query_candidates(symptom: str, table_name: str, search_mode: str, top_k: int, engine: str | None,
                      overfetch_factor: int, store: StoreConfig) -> list[dict]:
     """Vector search, then the engine filter: with an engine, fetch overfetch_factor x more so that
@@ -279,6 +282,7 @@ def _stored_text(content: str) -> list[str]:
     return [f"  > {line}" for line in content.splitlines()]
 
 
+@traceable(run_type="chain")
 def compose_internal_references(
     matched_standard: dict | None,
     verified_jiras: list[dict],
@@ -358,6 +362,7 @@ def build_gate_prompt(symptom: str, runbook_hits: list[dict], standard_hits: lis
     return gate_prompt
 
 
+@traceable(run_type="chain")
 def check_relevance(symptom: str, ticket_hits: list[dict], document_hits: list[dict], implementation: str,
                     langchain_model: str, llm_provider: str) -> RelevanceCheck:
     """Builds the gate prompt and runs the configured gate: "hand" (default) or "langchain" (comparison only)."""
@@ -367,6 +372,7 @@ def check_relevance(symptom: str, ticket_hits: list[dict], document_hits: list[d
     return check_relevance_hand_built(gate_prompt, GATE_SYSTEM_INSTRUCTION, llm_provider=llm_provider)
 
 
+@traceable(run_type="chain")
 def check_relevance_hand_built(gate_prompt: str, system_instruction: str, *,
                                llm_provider: str | None = None) -> RelevanceCheck:
     """The RelevanceCheck gate through our own provider helpers (the default)."""
@@ -379,6 +385,7 @@ def check_relevance_hand_built(gate_prompt: str, system_instruction: str, *,
     )
 
 
+@traceable(run_type="chain")
 def check_relevance_langchain(gate_prompt: str, system_instruction: str, *,
                               model_name: str = "anthropic:claude-haiku-5-5") -> RelevanceCheck:
     """The same gate through LangChain structured output, for the hand-built vs LangChain comparison."""

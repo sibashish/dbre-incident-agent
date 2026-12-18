@@ -4,6 +4,7 @@ import time
 from typing import Type, TypeVar
 
 import anthropic
+from langsmith import traceable
 from pydantic import BaseModel
 
 # Importing gemini_helper loads .env and attaches the shared telemetry log file handler
@@ -38,6 +39,7 @@ def _get_client() -> anthropic.Anthropic:
     return _client
 
 
+@traceable(run_type="llm")
 def call_claude(
     prompt: str,
     system_instruction: str = DEFAULT_SYSTEM_ROLE,
