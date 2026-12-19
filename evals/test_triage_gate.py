@@ -119,13 +119,8 @@ def compute_metrics(rows: list[dict]) -> dict:
 
 
 def run_graph_retrieval_and_gate(graph, query: str):
-    """Streams the graph and stops after the gate: the eval scores retrieval and the gate, and the guidance LLM call would only spend quota."""
-    state: dict = {}
-    for update in graph.stream({"symptom": query}, stream_mode="updates"):
-        for node_update in update.values():
-            state.update(node_update)
-        if "gate" in state:
-            break
+    """Runs the graph built without the guidance LLM call: the eval scores retrieval and the gate only."""
+    state = graph.invoke({"symptom": query})
     return state["ticket_hits"], state["document_hits"], state["gate"]
 
 
@@ -137,7 +132,7 @@ def eval_run() -> dict:
         pytest.fail(f"Stores not seeded with the current seed data ({status}). Run: python seed.py --db-target {DB_TARGET} --reset")
     cases = json.loads(GOLDEN_FILE.read_text())
     rows = []
-    graph = build_incident_graph(CFG) if RUNNER == "graph" else None
+    graph = build_incident_graph(CFG, with_guidance=False) if RUNNER == "graph" else None
     for case in cases:
         if graph:
             runbook_hits, standard_hits, gate = run_graph_retrieval_and_gate(graph, case["query"])

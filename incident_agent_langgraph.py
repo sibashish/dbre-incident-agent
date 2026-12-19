@@ -11,7 +11,6 @@ import sys
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from langsmith import traceable
 
 from config import AppConfig, load_config
 from helper.llm import call_llm
@@ -42,10 +41,12 @@ class IncidentState(TypedDict, total=False):
     rejection: str
 
 
-def build_incident_graph(cfg: AppConfig):
-    """Wires the nodes and edges; cfg is captured by each node so the state stays small."""
+def build_incident_graph(cfg: AppConfig, with_guidance: bool = True):
+    """Wires the nodes and edges; cfg is captured by each node so the state stays small.
 
-    @traceable(run_type="retriever", name="retrieve")
+    with_guidance=False makes the guidance node a no-op, so the evals (which score retrieval and the gate only)
+    finish every run normally without spending an LLM call per case."""
+
     def retrieve(state: IncidentState) -> IncidentState:
         """Engine detection, hybrid tickets and dense playbooks, engine filter, cross-encoder rerank of tickets."""
         symptom = state["symptom"]
@@ -81,7 +82,6 @@ def build_incident_graph(cfg: AppConfig):
             )
         return {"engine": engine, "ticket_hits": ticket_hits, "document_hits": document_hits}
 
-    @traceable(run_type="chain", name="gate")
     def gate(state: IncidentState) -> IncidentState:
         """RelevanceCheck: database issue or not, which tickets solve it, at most one playbook."""
         decision = check_relevance(
@@ -97,7 +97,6 @@ def build_incident_graph(cfg: AppConfig):
     def route_after_gate(state: IncidentState) -> Literal["references", "reject"]:
         return "references" if state["gate"].is_valid_db_issue else "reject"
 
-    @traceable(run_type="chain", name="references")
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored (no LLM)."""
         decision = state["gate"]
@@ -114,10 +113,11 @@ def build_incident_graph(cfg: AppConfig):
         )
         return {"references": text}
 
-    @traceable(run_type="llm", name="guidance")
     def guidance(state: IncidentState) -> IncidentState:
         """Section 2: general model knowledge from the symptom only, so a stale runbook cannot leak in.
         Web search is not part of the graph yet (it stays in IncidentSession.generate_first_guidance)."""
+        if not with_guidance:
+            return {}
         answer = call_llm(
             prompt=build_guidance_prompt(state["symptom"]),
             system_instruction=GUIDANCE_SYSTEM_INSTRUCTION,
