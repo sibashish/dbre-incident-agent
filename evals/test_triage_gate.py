@@ -23,6 +23,7 @@ from config import load_config
 from helper.reranker_helper import is_reranker_enabled, to_reranker_label
 from seed import seed_status
 from seed_data import SEED_FINGERPRINT
+from incident_agent_langgraph import build_incident_graph
 from vectordb_rag_troubleshooting import run_retrieval_and_gate
 
 EVAL_DIR = Path(__file__).parent
@@ -38,6 +39,10 @@ GATE_IMPL = CFG.gate.implementation   # "langchain" runs the LangChain structure
 RUN_NAME = BASE_RUN_NAME if is_reranker_enabled(CFG.reranker.enabled) else f"{BASE_RUN_NAME}-norerank"
 if GATE_IMPL != "hand":   # own results file, still compared against the hand-built baseline
     RUN_NAME = f"{RUN_NAME}-{GATE_IMPL}"
+# EVAL_RUNNER=graph runs retrieve -> gate through the LangGraph graph (E-017); own results file, compared with the hand-built baseline
+RUNNER = os.getenv("EVAL_RUNNER", "hand")
+if RUNNER == "graph":
+    RUN_NAME = f"{RUN_NAME}-graph"
 RERANKER = to_reranker_label(CFG.reranker.enabled, CFG.reranker.model, CFG.reranker.revision)
 # Pin Gemini to one model so rate-limit fallbacks can't silently change what a run measures.
 # flash-lite is the model that answered the committed Gemini baselines; override with GEMINI_MODEL.
@@ -113,6 +118,17 @@ def compute_metrics(rows: list[dict]) -> dict:
     return metrics
 
 
+def run_graph_retrieval_and_gate(graph, query: str):
+    """Streams the graph and stops after the gate: the eval scores retrieval and the gate, and the guidance LLM call would only spend quota."""
+    state: dict = {}
+    for update in graph.stream({"symptom": query}, stream_mode="updates"):
+        for node_update in update.values():
+            state.update(node_update)
+        if "gate" in state:
+            break
+    return state["ticket_hits"], state["document_hits"], state["gate"]
+
+
 @pytest.fixture(scope="module")
 def eval_run() -> dict:
     # Scores only mean something against the current seed data, so refuse to run on an empty or older store
@@ -121,8 +137,12 @@ def eval_run() -> dict:
         pytest.fail(f"Stores not seeded with the current seed data ({status}). Run: python seed.py --db-target {DB_TARGET} --reset")
     cases = json.loads(GOLDEN_FILE.read_text())
     rows = []
+    graph = build_incident_graph(CFG) if RUNNER == "graph" else None
     for case in cases:
-        runbook_hits, standard_hits, gate = run_retrieval_and_gate(case["query"], cfg=CFG)
+        if graph:
+            runbook_hits, standard_hits, gate = run_graph_retrieval_and_gate(graph, case["query"])
+        else:
+            runbook_hits, standard_hits, gate = run_retrieval_and_gate(case["query"], cfg=CFG)
         retrieved = [h["metadata"].get("jira_ref") for h in runbook_hits]
         # Mirror run_query: only gate-approved IDs that were actually retrieved are shown.
         shown = [j for j in gate.relevant_jira_ids if j in retrieved]
@@ -161,6 +181,7 @@ def eval_run() -> dict:
         "llm_provider": LLM_PROVIDER,
         "llm_model": LLM_MODEL,
         "gate_impl": GATE_IMPL,
+        "runner": RUNNER,
         "reranker": RERANKER,
         "engine_filter": "on" if CFG.retrieval.engine_filter.enabled else "off",
         "seed_fingerprint": SEED_FINGERPRINT,
