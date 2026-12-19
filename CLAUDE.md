@@ -38,7 +38,7 @@ docker compose --profile tools run --rm dbre-toolbox   # optional DBRE toolbox c
 python vectordb_rag_troubleshooting.py --db-target docker|aurora|pinecone   # default: store.target in config/default.yaml
 python vectordb_rag_troubleshooting.py --reranker off   # skip the cross-encoder (on by default)
 python vectordb_rag_troubleshooting.py --set retrieval.tickets.top_k=5   # override any setting in the YAML
-python incident_agent_langgraph.py "MySQL replica lag keeps growing"   # Sections 1 and 2 through the LangGraph graph (no follow-ups yet); --draw prints the Mermaid diagram
+python incident_agent_langgraph.py "MySQL replica lag keeps growing"   # Sections 1 and 2 through the LangGraph graph (tables searched in parallel, one `SearchSource` each; no follow-ups yet); --draw prints the Mermaid diagram
 
 tail -f gemini_telemetry.log       # all LLM/embedding telemetry goes here, not stdout
 ```

@@ -4,8 +4,10 @@ Sketch of `incident_agent_langgraph.py` before it is built. Section 3 (follow-up
 
 ```mermaid
 flowchart TD
-    START([START]) --> retrieve
-    retrieve["retrieve<br/>hybrid runbooks + dense playbooks<br/>engine filter, reranker<br/>(DB, embeddings)"] --> gate
+    START([START]) --> plan
+    plan["plan<br/>engine detection"] -.->|"Send, one per source (parallel)"| search_source
+    search_source["search_source<br/>vector search, engine filter, rerank if the source asks<br/>(DB, embeddings)"] --> join
+    join["join<br/>reducer merge_hits collected every branch"] --> gate
     gate["gate<br/>RelevanceCheck<br/>(LLM)"] -->|is_valid_db_issue| references
     gate -->|not valid| reject
     references["references<br/>Section 1: approved playbook + tickets verbatim<br/>staleness warnings<br/>(no LLM)"] --> guidance
@@ -15,11 +17,14 @@ flowchart TD
 
 ## State
 
-`symptom`, `candidates`, `gate_result`, `references`, `guidance`
+`symptom`, `engine`, `hits` (reducer `merge_hits`, one key per source), `ticket_hits`, `document_hits`, `gate`, `references`, `guidance`, `rejection`
+
+Sources come from `search_sources(cfg)` (tickets, documents). A new table (scanned documents, CSV/spreadsheets) is one more `SearchSource`; the graph does not change. The gate still reads only tickets and playbooks until its schema is generalised.
 
 ## Edges
 
-- Fixed: `START → retrieve → gate`, `references → guidance → END`, `reject → END`
+- Fixed: `START → plan`, `search_source → join → gate`, `references → guidance → END`, `reject → END`
+- Fan-out after `plan`: `Send` per source
 - Conditional after `gate`: valid DB issue → `references`, else → `reject`
 
 ## Check after building

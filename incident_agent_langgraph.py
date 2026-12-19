@@ -8,9 +8,11 @@ Section 3 (follow-ups) is left out: it becomes a ReAct loop in step 6.
     python incident_agent_langgraph.py --draw
 """
 import sys
-from typing import Literal, TypedDict
+from dataclasses import dataclass
+from typing import Annotated, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
 
 from config import AppConfig, load_config
 from helper.llm import call_llm
@@ -29,10 +31,35 @@ from vectordb_rag_troubleshooting import (
 OFF_TOPIC_MESSAGE = "Off-topic query detected: This assistant only handles database and cloud infrastructure troubleshooting."
 
 
+@dataclass(frozen=True)
+class SearchSource:
+    """One searchable table. The graph runs one parallel search per entry, so a new table is a new entry here."""
+    name: str                # key in IncidentState.hits
+    table: str
+    search_mode: str
+    top_k: int
+    rerank: bool = False     # cross-encoder over an over-fetched candidate list (needs reranker.fetch_k >= top_k)
+
+
+def search_sources(cfg: AppConfig) -> list[SearchSource]:
+    """Tickets and playbooks today; scanned documents and CSV/spreadsheet tables become more entries."""
+    return [
+        SearchSource("tickets", cfg.store.tickets_table, cfg.retrieval.tickets.search_mode, cfg.retrieval.tickets.top_k, rerank=True),
+        SearchSource("documents", cfg.store.documents_table, cfg.retrieval.documents.search_mode, cfg.retrieval.documents.top_k),
+    ]
+
+
+def merge_hits(current: dict[str, list[dict]], new: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """Reducer: parallel searches each return {source name: hits}; merging by key makes the result independent of finish order."""
+    return {**current, **new}
+
+
 class IncidentState(TypedDict, total=False):
     """What flows between the nodes; each node returns only the keys it sets."""
     symptom: str
     engine: str | None
+    source: SearchSource                                # input of one search_source branch (set by Send)
+    hits: Annotated[dict[str, list[dict]], merge_hits]  # written by the parallel searches
     ticket_hits: list[dict]
     document_hits: list[dict]
     gate: RelevanceCheck
@@ -41,46 +68,49 @@ class IncidentState(TypedDict, total=False):
     rejection: str
 
 
-def build_incident_graph(cfg: AppConfig, with_guidance: bool = True):
+def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: list[SearchSource] | None = None):
     """Wires the nodes and edges; cfg is captured by each node so the state stays small.
 
     with_guidance=False makes the guidance node a no-op, so the evals (which score retrieval and the gate only)
-    finish every run normally without spending an LLM call per case."""
+    finish every run normally without spending an LLM call per case.
+    sources defaults to search_sources(cfg); tests pass more to show that the graph does not change."""
+    sources = search_sources(cfg) if sources is None else sources
 
-    def retrieve(state: IncidentState) -> IncidentState:
-        """Engine detection, hybrid tickets and dense playbooks, engine filter, cross-encoder rerank of tickets."""
-        symptom = state["symptom"]
-        tickets_cfg, documents_cfg, engine_cfg = cfg.retrieval.tickets, cfg.retrieval.documents, cfg.retrieval.engine_filter
-        rerank_on = is_reranker_enabled(cfg.reranker.enabled)
+    def plan(state: IncidentState) -> IncidentState:
+        """Engine detection: the one thing every search needs to agree on."""
+        engine_on = cfg.retrieval.engine_filter.enabled
+        return {"engine": detect_engine_family(state["symptom"]) if engine_on else None}
 
-        engine = detect_engine_family(symptom) if engine_cfg.enabled else None
-        ticket_hits = query_candidates(
+    def fan_out(state: IncidentState) -> list[Send]:
+        """One search_source branch per source; LangGraph runs them in parallel."""
+        return [Send("search_source", {**state, "source": source}) for source in sources]
+
+    def search_source(state: IncidentState) -> IncidentState:
+        """One table: vector search, engine filter, and the cross-encoder rerank if the source asks for it."""
+        source, symptom = state["source"], state["symptom"]
+        rerank_on = source.rerank and is_reranker_enabled(cfg.reranker.enabled)
+        hits = query_candidates(
             symptom,
-            table_name=cfg.store.tickets_table,
-            search_mode=tickets_cfg.search_mode,
-            top_k=cfg.reranker.fetch_k if rerank_on else tickets_cfg.top_k,
-            engine=engine,
-            overfetch_factor=engine_cfg.overfetch_factor,
+            table_name=source.table,
+            search_mode=source.search_mode,
+            top_k=cfg.reranker.fetch_k if rerank_on else source.top_k,
+            engine=state["engine"],
+            overfetch_factor=cfg.retrieval.engine_filter.overfetch_factor,
             store=cfg.store,
         )
-        document_hits = query_candidates(
-            symptom,
-            table_name=cfg.store.documents_table,
-            search_mode=documents_cfg.search_mode,
-            top_k=documents_cfg.top_k,
-            engine=engine,
-            overfetch_factor=engine_cfg.overfetch_factor,
-            store=cfg.store,
-        )
-        if rerank_on:  # playbooks keep vector order: the reranker ranked them worse on the golden set
-            ticket_hits = rerank_with_cross_encoder(
+        if rerank_on:
+            hits = rerank_with_cross_encoder(
                 symptom,
-                ticket_hits,
-                top_k=tickets_cfg.top_k,
+                hits,
+                top_k=source.top_k,
                 model_name=cfg.reranker.model,
                 revision=cfg.reranker.revision,
             )
-        return {"engine": engine, "ticket_hits": ticket_hits, "document_hits": document_hits}
+        return {"hits": {source.name: hits}}
+
+    def join(state: IncidentState) -> IncidentState:
+        """All searches are done: expose the two sources the gate and Section 1 read today under their own keys."""
+        return {"ticket_hits": state["hits"].get("tickets", []), "document_hits": state["hits"].get("documents", [])}
 
     def gate(state: IncidentState) -> IncidentState:
         """RelevanceCheck: database issue or not, which tickets solve it, at most one playbook."""
@@ -130,14 +160,18 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True):
         return {"rejection": OFF_TOPIC_MESSAGE}
 
     graph = StateGraph(IncidentState)
-    graph.add_node("retrieve", retrieve)
+    graph.add_node("plan", plan)
+    graph.add_node("search_source", search_source)
+    graph.add_node("join", join)
     graph.add_node("gate", gate)
     graph.add_node("references", references)
     graph.add_node("guidance", guidance)
     graph.add_node("reject", reject)
 
-    graph.add_edge(START, "retrieve")
-    graph.add_edge("retrieve", "gate")
+    graph.add_edge(START, "plan")
+    graph.add_conditional_edges("plan", fan_out, ["search_source"])
+    graph.add_edge("search_source", "join")
+    graph.add_edge("join", "gate")
     graph.add_conditional_edges("gate", route_after_gate, {"references": "references", "reject": "reject"})
     graph.add_edge("references", "guidance")
     graph.add_edge("guidance", END)
