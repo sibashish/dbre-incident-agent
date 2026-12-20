@@ -122,8 +122,8 @@ class ScriptedChatModel:
     def __init__(self, replies: list[AIMessage]):
         self.replies, self.seen, self.bound_tools = list(replies), [], []
 
-    def bind_tools(self, tools):
-        self.bound_tools.append(len(tools))
+    def bind_tools(self, tools, tool_choice=None):
+        self.bound_tools.append((len(tools), tool_choice))
         return self
 
     def invoke(self, messages):
@@ -176,7 +176,7 @@ def test_react_tools_are_taken_away_after_max_rounds(monkeypatch):
     model = ScriptedChatModel([call(1), call(2), AIMessage("final")])
     graph, _ = _react_graph(monkeypatch, model, overrides=["conversation.max_tool_rounds=2"])
     assert agent.run_followup(graph, "keep searching", thread_id="t") == "final"
-    assert model.bound_tools == [4, 4]          # the third turn ran without tools
+    assert model.bound_tools == [(4, None), (4, None), (4, {"type": "none"})]   # the third turn may not call tools
 
 
 def test_split_for_summary_never_cuts_a_tool_exchange():
@@ -267,3 +267,50 @@ def test_web_search_is_skipped_for_gemini(monkeypatch):
     monkeypatch.setattr(agent, "call_claude_web_search", lambda **k: (_ for _ in ()).throw(AssertionError("no web search")))
     cfg = load_config(environ={}, overrides=["web_search.enabled=true", "llm.provider=gemini"])
     assert agent.run_incident("MySQL replica lag", cfg)["guidance"] == "reply 1"
+
+
+def test_limit_tool_calls_drops_the_extra_calls_and_their_content_blocks():
+    from langchain_core.messages import AIMessage
+    calls = [{"name": "search_runbooks", "args": {"query": f"q{i}"}, "id": f"c{i}"} for i in range(3)]
+    blocks = [{"type": "text", "text": "searching"}] + [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["args"]} for c in calls]
+    limited = agent.limit_tool_calls(AIMessage(content=blocks, tool_calls=calls), 2)
+    assert [c["id"] for c in limited.tool_calls] == ["c0", "c1"]
+    assert [b.get("id") for b in limited.content if b["type"] == "tool_use"] == ["c0", "c1"]
+    assert len(agent.limit_tool_calls(AIMessage("x", tool_calls=calls[:1]), 2).tool_calls) == 1
+
+
+def test_react_tool_calls_are_capped_across_one_round(monkeypatch):
+    many = AIMessage("", tool_calls=[{"name": "search_runbooks", "args": {"query": f"q{i}"}, "id": f"c{i}"} for i in range(5)])
+    model = ScriptedChatModel([many, AIMessage("final")])
+    graph, _ = _react_graph(monkeypatch, model, overrides=["conversation.max_tool_calls=2"])
+    assert agent.run_followup(graph, "search a lot", thread_id="t") == "final"
+    results = [m for m in model.seen[1] if isinstance(m, ToolMessage)]
+    assert len(results) == 2
+    assert model.bound_tools == [(4, None), (4, {"type": "none"})]   # the second turn had no calls left
+
+
+def test_strip_old_thinking_keeps_only_the_current_questions_blocks():
+    from langchain_core.messages import AIMessage, HumanMessage
+    thinking = {"type": "thinking", "thinking": "hmm", "signature": "sig"}
+    text = {"type": "text", "text": "answer"}
+    messages = [HumanMessage("q0"), AIMessage(content=[thinking, text]), HumanMessage("q1"), AIMessage(content=[thinking, text])]
+    cleaned = agent.strip_old_thinking(messages)
+    assert cleaned[1].content == [text]
+    assert cleaned[3].content == [thinking, text]
+    assert messages[1].content == [thinking, text]      # the stored conversation is not changed
+
+
+def test_budget_note_goes_in_a_trailing_message_not_the_system_prompt(monkeypatch):
+    many = AIMessage("", tool_calls=[{"name": "search_runbooks", "args": {"query": "q"}, "id": "c1"}])
+    model = ScriptedChatModel([many, AIMessage("final")])
+    graph, _ = _react_graph(monkeypatch, model, overrides=["conversation.max_tool_calls=1"])
+    agent.run_followup(graph, "search", thread_id="t")
+    first_system, last_system = model.seen[0][0], model.seen[1][0]
+    assert first_system == last_system and agent.TOOL_BUDGET_SPENT_NOTE not in str(last_system)
+    assert model.seen[1][-1].content == agent.TOOL_BUDGET_SPENT_NOTE
+
+
+def test_empty_final_answer_gets_a_fallback(monkeypatch):
+    model = ScriptedChatModel([AIMessage(content=[{"type": "thinking", "thinking": "x", "signature": "s"}])])
+    graph, _ = _react_graph(monkeypatch, model)
+    assert agent.run_followup(graph, "anything", thread_id="t") == agent.EMPTY_ANSWER_MESSAGE

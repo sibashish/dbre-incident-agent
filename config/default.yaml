@@ -61,4 +61,5 @@ conversation:
   keep_last_messages: 4       # graph: messages kept verbatim after a summary (the first exchange is also kept)
   followup_mode: plain        # graph: plain (one LLM call per question) | react (agent with read-only tools; Claude only)
   agent_model: anthropic:claude-haiku-5-5   # react mode: LangChain chat model that calls the tools
-  max_tool_rounds: 4          # react mode: tool rounds per question; then the tools are taken away to force an answer
+  max_tool_rounds: 4          # react mode: tool rounds per question; then tool use is switched off to force an answer
+  max_tool_calls: 6           # react mode: tool calls per question in all (one round can hold several parallel calls); extra calls are dropped

@@ -28,3 +28,17 @@ def test_rate_limits_server_errors_and_timeouts_are_transient():
 def test_client_errors_are_not_transient():
     assert not is_transient_error(FakeApiError(400))
     assert not is_transient_error(ValueError("invalid JSON for the response schema"))
+
+
+def test_embedding_cache_works_from_another_thread(tmp_path, monkeypatch):
+    import threading
+    from helper import gemini_helper
+
+    monkeypatch.setattr(gemini_helper, "EMBEDDING_CACHE", str(tmp_path / "cache.sqlite3"))
+    monkeypatch.setattr(gemini_helper, "_cache_local", threading.local())
+    gemini_helper._embedding_cache_put("k", "m", [0.1, 0.2])
+    found = []
+    thread = threading.Thread(target=lambda: found.append(gemini_helper._embedding_cache_get("k")))
+    thread.start()
+    thread.join()
+    assert found == [[0.1, 0.2]]

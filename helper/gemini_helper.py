@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Type, TypeVar
@@ -68,7 +69,7 @@ PINNED_MODEL_RETRY_DELAYS = (2, 5, 10, 20)
 # (the free tier allows 1,000 embedding requests per day). Set EMBEDDING_CACHE=off to disable.
 EMBEDDING_CACHE = os.getenv("EMBEDDING_CACHE", str(REPO_ROOT / ".cache" / "embeddings.sqlite3"))
 
-_cache_conn: sqlite3.Connection | None = None
+_cache_local = threading.local()   # sqlite3 connections cannot cross threads, and LangGraph runs parallel nodes and tools in threads
 
 DEFAULT_SYSTEM_ROLE = "You are a concise, accurate technical and analytical AI assistant."
 
@@ -177,16 +178,15 @@ def _embedding_cache_key(model: str, dimensions: int, task_type: str, text: str)
 
 
 def _get_cache_conn() -> sqlite3.Connection | None:
-    global _cache_conn
+    """One connection per thread."""
     if EMBEDDING_CACHE.lower() == "off":
         return None
-    if _cache_conn is None:
+    conn = getattr(_cache_local, "conn", None)
+    if conn is None:
         os.makedirs(os.path.dirname(EMBEDDING_CACHE) or ".", exist_ok=True)
-        _cache_conn = sqlite3.connect(EMBEDDING_CACHE)
-        _cache_conn.execute(
-            "CREATE TABLE IF NOT EXISTS embeddings (key TEXT PRIMARY KEY, model TEXT, dims INTEGER, vector TEXT)"
-        )
-    return _cache_conn
+        conn = _cache_local.conn = sqlite3.connect(EMBEDDING_CACHE, timeout=10)
+        conn.execute("CREATE TABLE IF NOT EXISTS embeddings (key TEXT PRIMARY KEY, model TEXT, dims INTEGER, vector TEXT)")
+    return conn
 
 
 def _embedding_cache_get(key: str) -> list[float] | None:

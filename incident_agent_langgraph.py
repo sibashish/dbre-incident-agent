@@ -50,8 +50,15 @@ NO_INCIDENT_MESSAGE = "There is no open incident on this thread. Start with a sy
 FOLLOWUP_TOOL_RULES = (
     "You can look things up with read-only tools. Use them only when the question needs internal records or a new "
     "search; otherwise answer from the conversation. Search results are unvetted candidates: say which record each "
-    "statement comes from and that it may be outdated. Records returned by get_ticket are the gate-approved ones."
+    "statement comes from and that it may be outdated. Records returned by get_ticket are the gate-approved ones. "
+    "The first answer in this conversation was told not to cite ticket numbers; that applied to it only. In follow-ups, "
+    "always name the ID of every record you mention."
 )
+TOOL_BUDGET_SPENT_NOTE = (
+    "Your tool budget for this question is used up. Answer now from the results above, and say plainly which of the "
+    "requested lookups were not run."
+)
+EMPTY_ANSWER_MESSAGE = "I could not finish this lookup within the tool budget. Ask again with a narrower question."
 SUMMARY_PREFIX = "Summary of the earlier part of this incident conversation:\n"
 OFF_TOPIC_MESSAGE = "Off-topic query detected: This assistant only handles database and cloud infrastructure troubleshooting."
 
@@ -120,6 +127,33 @@ def split_for_summary(messages: list[BaseMessage], keep_last: int) -> list[BaseM
     while start < len(messages) and not isinstance(messages[start], HumanMessage):
         start += 1
     return messages[2:start] if start < len(messages) else []
+
+
+def limit_tool_calls(message: AIMessage, allowed: int) -> AIMessage:
+    """Keeps the first `allowed` tool calls of a model turn. The dropped calls also leave the content blocks, because
+    Claude rejects a tool_use block that has no tool result."""
+    if len(message.tool_calls) <= allowed:
+        return message
+    kept = message.tool_calls[:allowed]
+    kept_ids = {call["id"] for call in kept}
+    content = message.content
+    if isinstance(content, list):
+        content = [b for b in content if not (isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in kept_ids)]
+    return AIMessage(content=content, tool_calls=kept, id=message.id)
+
+
+def strip_old_thinking(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Claude signs each thinking block against the system prompt and tools of its own request, so blocks from earlier
+    questions (whose system prompt may have differed, for example before a summary) are rejected. Only the current
+    question's blocks, which a tool loop needs, are kept; the API ignores earlier ones anyway."""
+    last_human = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1)
+    cleaned = []
+    for i, message in enumerate(messages):
+        if i < last_human and isinstance(message, AIMessage) and isinstance(message.content, list):
+            blocks = [b for b in message.content if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))]
+            message = AIMessage(content=blocks, tool_calls=message.tool_calls, id=message.id)
+        cleaned.append(message)
+    return cleaned
 
 
 def to_text(content) -> str:
@@ -329,20 +363,25 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         return {"messages": [HumanMessage(state["question"])]}
 
     def agent(state: IncidentState) -> IncidentState:
-        """One model turn: answer, or call tools. After max_tool_rounds the tools are taken away to force an answer."""
+        """One model turn: answer, or call tools. After max_tool_rounds or max_tool_calls tool use is switched off (tool_choice none) to force an answer; calls beyond the budget are dropped."""
         messages = state["messages"]
         last_human = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
-        tool_rounds = sum(isinstance(m, AIMessage) and bool(m.tool_calls) for m in messages[last_human:])
+        turn_calls = [m for m in messages[last_human:] if isinstance(m, AIMessage) and m.tool_calls]
+        calls_left = cfg.conversation.max_tool_calls - sum(len(m.tool_calls) for m in turn_calls)
         agent_model = init_chat_model(cfg.conversation.agent_model)
-        model = agent_model.bind_tools(tools) if tool_rounds < cfg.conversation.max_tool_rounds else agent_model
+        tools_allowed = len(turn_calls) < cfg.conversation.max_tool_rounds and calls_left > 0
+        # The tools list stays the same on every turn (Claude binds its thinking blocks to it); an exhausted budget forbids calls instead
+        model = agent_model.bind_tools(tools) if tools_allowed else agent_model.bind_tools(tools, tool_choice={"type": "none"})
         system = GUIDANCE_SYSTEM_INSTRUCTION + "\n\n" + FOLLOWUP_TOOL_RULES
         if state.get("summary"):
             system += "\n\n" + SUMMARY_PREFIX + state["summary"]
-        window = select_window(messages, cfg.conversation.max_history_messages)
-        answer = model.invoke([("system", system), *window])
+        window = strip_old_thinking(select_window(messages, cfg.conversation.max_history_messages))
+        if not tools_allowed:   # a trailing message, not the system prompt: Claude binds thinking blocks to the system prompt and tools
+            window = [*window, HumanMessage(TOOL_BUDGET_SPENT_NOTE)]
+        answer = limit_tool_calls(model.invoke([("system", system), *window]), max(calls_left, 0))
         update: IncidentState = {"messages": [answer]}
         if not answer.tool_calls:
-            update["reply"] = to_text(answer.content)
+            update["reply"] = to_text(answer.content).strip() or EMPTY_ANSWER_MESSAGE
         return update
 
     def route_after_followup(state: IncidentState) -> Literal["summarize_history", "__end__"]:

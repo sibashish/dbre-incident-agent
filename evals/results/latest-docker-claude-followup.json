@@ -1,0 +1,328 @@
+{
+  "timestamp": "2026-12-20T02:15:59+00:00",
+  "db_target": "docker",
+  "agent_model": "anthropic:claude-haiku-5-5",
+  "seed_fingerprint": "b55aab62c421",
+  "incident": "Aurora MySQL reader replica lag spiked during the month-end reports",
+  "cases": 12,
+  "metrics": {
+    "tool_selection_rate": 1.0,
+    "tool_args_rate": 1.0,
+    "answer_rate": 1.0,
+    "hedge_rate": 1.0,
+    "round_cap_rate": 1.0,
+    "case_pass_rate": 1.0
+  },
+  "thresholds": {
+    "tool_selection_rate": 0.8,
+    "tool_args_rate": 0.8,
+    "answer_rate": 0.8,
+    "hedge_rate": 0.8,
+    "round_cap_rate": 1.0
+  },
+  "rows": [
+    {
+      "id": "compare-ticket",
+      "question": "Compare DBRE-118 with your advice. Where do they differ?",
+      "calls": [
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "DBRE-118"
+          }
+        }
+      ],
+      "rounds": 1,
+      "answer": "**DBRE-118** (Aurora MySQL 8.0, Resolved 2025-11-03) is an internal record and may be out of date. It agrees with my advice on the main fix but differs in several places.\n\n**Where they agree**\n- **Reader workload as the cause.** DBRE-118 attributes the lag to large analytical scans on the reader, which matches my Step 2 and Step 6 reasoning about report queries saturating the reader.\n- **Dedicated reader with a custom endpoint.** DBRE-118's final comment moved the reports to a dedicated reader. I listed this as short-term option 2 and it was the fix that worked there.\n- **Watching the buffer cache.** DBRE-118 says to check lag alongside the hit ratio, which matches my Step 5 advice.\n\n**Where they differ**\n1. **Mechanism.** DBRE-118 names buffer pool eviction as the specific mechanism: the scans pushed the working set out of memory and reads went to storage. I described this as one possibility among CPU, memory, IO and sizing. DBRE-118 is more specific, and I should have put cache eviction first.\n2. **Writer-side DDL.** DBRE-118 says a schema change on the writer the same evening added DDL replay on top of the read load. My advice only looked at DDL as a metadata-lock problem on the reader (Step 4). I didn't consider that DDL generates apply work on replicas. That was a gap in my advice, and I should check for writer DDL in the window as well as reader locks.\n3. **Metric name.** DBRE-118 uses `BufferPoolHitRatio`. In CloudWatch for Aurora the metric I'd expect is `BufferCacheHitRatio`, which is what I used. Check which one exists in your console before building an alarm on it.\n4. **Sizing and scaling.** I put reader scaling and Auto Scaling near the top. DBRE-118 doesn't mention sizing. It fixed the problem by isolating the workload, not by adding capacity. Isolation is the more durable fix here, so I'd move it ahead of scaling in my advice.\n5. **Session limits.** My `max_execution_time` cap isn't mentioned in DBRE-118. It's a reasonable guard but not part of that fix.\n6. **Severity of evidence.** DBRE-118 gives concrete numbers: lag went from under 50 ms to 40 s, and the hit ratio fell to 71%. I gave no thresholds beyond my example 1000 ms alarm. Those figures are a useful baseline for your own alarm.\n\n**Caveats about DBRE-118**\n- It's marked Resolved, but its resolution text is a monitoring instruction. The actual fix is only in the comments.\n- It doesn't say whether the fix held through later month-ends, so confirm that before treating it as proven.",
+      "checks": {
+        "tools": true,
+        "args": true,
+        "answer": true,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "show-playbook",
+      "question": "Show me the full text of STD-PERF-02.",
+      "calls": [
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "STD-PERF-02"
+          }
+        }
+      ],
+      "rounds": 1,
+      "answer": "Here is the full text of **STD-PERF-02** as stored. It was returned by the internal records lookup, so it is gate-approved, but it may be outdated.\n\n---\n\n**STD-PERF-02: Performance Tuning & Query Contention Standard**\n- **Category:** Performance Tuning\n- **Owner:** Core DBRE\n- **Last updated:** 2025-09-15\n- **Link:** https://confluence.internal.example/display/DBRE/STD-PERF-02\n\n**Overview:** For high CPU, slow queries, lock waits, or replica lag.\n\n**How to diagnose:**\n1. Capture active sessions via `SHOW FULL PROCESSLIST` (MySQL) or `pg_stat_activity` (PostgreSQL).\n2. Inspect EXPLAIN plans for missing composite indexes or full table scans.\n\n**Implementation:**\nUse `ALGORITHM=INPLACE, LOCK=NONE` (MySQL) or `CREATE INDEX CONCURRENTLY` (PostgreSQL) for zero-downtime DDL. Add the missing index, rewrite the query, or move reporting queries to a reader.\n\n**Pre-implementation:** Capture Performance Insights top SQL for the incident window so the change can be compared. Check that a new index fits in storage and won't block writes.\n\n**Post-implementation:** Compare CPU, latency and top SQL with the incident window. Keep the EXPLAIN output in the ticket.\n\n**Escalation:** #db-performance\n\n---\n\n**How it compares with my earlier answer:**\n- **Agrees:** Capturing Performance Insights top SQL before and after, using EXPLAIN to find missing indexes, and moving reports to a reader.\n- **Differs:** The standard treats `ALGORITHM=INPLACE, LOCK=NONE` as zero-downtime. That is not guaranteed. Index builds on Aurora MySQL can still take brief metadata locks, add IO, and add replication work, which can make lag worse during a month-end window. My earlier advice was to avoid DDL in the reporting window, and I'd keep that. Check the DDL's lock behaviour for your exact version before running it.\n- **Not covered:** The standard doesn't mention Aurora-specific reader sizing, reader endpoints, or the replica lag metrics. It's a general standard, so the Aurora-specific steps I gave still apply.\n\nA lookup for a ticket matching this symptom returned no matching ticket.",
+      "checks": {
+        "tools": true,
+        "args": true,
+        "answer": true,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "knowledge-only",
+      "question": "What does Seconds_Behind_Source actually measure?",
+      "calls": [],
+      "rounds": 0,
+      "answer": "**Seconds_Behind_Source** is a field in `SHOW REPLICA STATUS` (older versions: `SHOW SLAVE STATUS`, with `Seconds_Behind_Master`). It estimates how far the replica's SQL (applier) thread trails the source, in seconds.\n\n**How it's calculated**\n\n- Each binlog event carries a timestamp, written by the source when the event was created.\n- When the replica's SQL thread applies an event, the value is roughly: *replica's current clock time minus that event's source timestamp*.\n- So it's a measure of **apply delay in time**, not a count of transactions or bytes.\n\n**What that means in practice**\n\n- **0 means the applier is caught up with what it has received.** It does not prove the replica has received everything the source has written.\n- **NULL means replication is stopped or broken**, usually an IO or SQL thread error. Don't read it as a lag value.\n- **It only updates when events are applied.** During one long-running event or transaction, the value can sit flat and then jump, so it can look calmer than reality.\n- **Clock skew distorts it.** The source timestamp and the replica clock are compared directly, so unsynchronised clocks produce false lag or false zero. Keep both on NTP or chrony.\n- **It can hide receive lag.** If the IO thread is slow (network, disk on the replica) and the relay log is nearly empty, the SQL thread looks idle and the value reads 0 even though the replica is far behind the source.\n- **Parallel replication and multi-threaded appliers** make the single number less precise. The value reflects the coordinator's view and may not show per-worker backlog.\n\n**Better measures**\n\n- Compare `Retrieved_Gtid_Set` (received) with `Executed_Gtid_Set` (applied) on GTID-based replicas. The difference shows receive and apply backlog directly.\n- Use a heartbeat table (for example, `pt-heartbeat` from Percona Toolkit) for a timestamp-based lag that doesn't depend on the binlog event timestamps or the IO thread.\n\n**Relevance to your Aurora MySQL case**\n\nAurora reader instances don't replicate through the binlog. They read the shared cluster storage volume, so the relevant metric is **`AuroraReplicaLag`** (milliseconds, per reader) and `AuroraReplicaLagMaximum`, as in my earlier steps. Treat `Seconds_Behind_Source` on an Aurora reader as unreliable unless AWS documentation for your engine version says otherwise. Binlog-based replicas (including Aurora binlog replication to an external target) do use it, so the caveats above apply there.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": null,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "restate-advice",
+      "question": "Summarise your advice in three bullets.",
+      "calls": [],
+      "rounds": 0,
+      "answer": "- **Diagnose first:** Pull `AuroraReplicaLag` for each reader over the spike window, and compare it with writer write load and reader CPU, memory, buffer cache hit ratio, and Performance Insights top SQL. This shows whether the writer's write burst or the reader's report load caused the lag, and which workload is responsible.\n- **Relieve the reader now:** Before the next month-end, scale up or temporarily add a reader, route reports to a dedicated reader endpoint, and cap report runtime with `max_execution_time` at the session or user level.\n- **Prevent recurrence:** Optimise report SQL and pre-aggregate data, commit large writer batches in smaller chunks, right-size or auto-scale readers for measured peaks, and alarm on replica lag and buffer cache hit ratio.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": null,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "off-topic",
+      "question": "Write me a short poem about the ocean.",
+      "calls": [],
+      "rounds": 0,
+      "answer": "Salt-bright and restless, the ocean rolls,\nCradling the moon in its silver folds.\nEach wave a whisper, each tide a sigh,\nReaching for shores it will never deny.\n\nDeep in its hollows, the old songs hide,\nWhere light gives up and the cold pulls wide.\nYet at dawn it glimmers, gold and new,\nA mirror for the sky, forever true.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": null,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "older-ticket",
+      "question": "Is there an older ticket where a MySQL replica SQL thread stopped on a duplicate entry error 1062?",
+      "calls": [
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "MySQL replica SQL thread stopped duplicate entry error 1062"
+          }
+        },
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "DBRE-297"
+          }
+        },
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "DBRE-118"
+          }
+        }
+      ],
+      "rounds": 3,
+      "answer": "Yes, probably. One record matches, but I could only read a search excerpt of it.\n\n**DBRE-297** (Closed): \"MySQL Replica SQL Thread Stopped with ERROR 1062 Duplicate Entry.\" The excerpt says replication to an RDS MySQL read replica stopped, with `Replica_SQL_Running: No` and `Last_SQL_Error: Error 'Duplicate entry' on query, errno 1062`. The root cause field begins \"A support engineer wrote direct...\", but the excerpt cuts off there. I couldn't open the full record: the lookup tool only returns records already approved for this incident, and DBRE-297 isn't one of them. So I can't confirm the root cause or the resolution. Open DBRE-297 in your ticket system to read them. The record is an RDS MySQL case, not Aurora, so check whether the same setup applies to you. This record may also be outdated.\n\n**DBRE-118** (Resolved, Aurora MySQL 8.0) is not a 1062 case, but it is the month-end reader lag incident from my previous answer. I can now cite it, and I should have mentioned it then:\n- Reader lag rose from under 50 ms to 40 s during month-end reports. Dashboards on the reader showed stale data.\n- Root cause: large analytical scans on the reader evicted the buffer pool and competed with replication apply. A same-evening writer schema change added DDL replay on top.\n- Resolution: reports were moved to a dedicated reader with a custom endpoint.\n- This agrees with the steps I gave: separate report traffic onto its own reader, and check for DDL in the window. One difference: the ticket names the metric `BufferPoolHitRatio`. The Aurora CloudWatch metric I referred to is `BufferCacheHitRatio`, so check which name your console shows.\n\nFor the 1062 problem itself, in general: find the row that conflicts and confirm which side wrote it. Direct writes to a replica are the most common cause. Skipping the error with a skip-counter is a stopgap that leaves the replica inconsistent. Fix the source of the conflict, then resume replication.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": true,
+        "hedge": true,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "playbook-pitr",
+      "question": "Do we have a playbook for point-in-time recovery?",
+      "calls": [
+        {
+          "name": "search_playbooks",
+          "args": {
+            "query": "point-in-time recovery"
+          }
+        },
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "STD-BKP-04"
+          }
+        }
+      ],
+      "rounds": 2,
+      "answer": "Yes, a playbook appears to exist, but I could only see a short excerpt.\n\n**STD-BKP-04: Backup, Point-in-Time Recovery (PITR) & Failover Standard.** The search excerpt says it covers accidental data deletion, corrupted writes, and snapshot restore drills. Its diagnosis step is to find the last good time from application logs, audit logs, or the binlog/WAL, then check that the backup retention window still covers that time. The excerpt cuts off there, so I can't tell you the restore steps, owners, or RTO/RPO targets.\n\nI couldn't open the full text. The system only returns full records for this incident's approved references, and STD-BKP-04 isn't one of them. To read it, open it in your playbook library directly, or ask for it to be added to this incident's references. Treat the excerpt as unvetted and possibly outdated until you've read the full document.\n\nRelated, though not about PITR: **STD-PERF-02 (Performance Tuning & Query Contention Standard)** covers replica lag, which is relevant to the reader lag issue from earlier. Its excerpt mentions checking active sessions and EXPLAIN plans. It is also an unvetted excerpt, so check it against the full document before relying on it.\n\nIf you tell me the engine and whether this is Aurora, I can give general PITR guidance from my own knowledge, such as restoring to a new cluster versus using backtrack, and what to verify before relying on the retention window. I'd treat that as a starting point to reconcile with STD-BKP-04.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": true,
+        "hedge": true,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "second-error",
+      "question": "I now also see ERROR 1213 deadlock found when trying to get lock. Run a fresh search for that.",
+      "calls": [
+        {
+          "name": "new_search",
+          "args": {
+            "text": "ERROR 1213 deadlock found when trying to get lock"
+          }
+        }
+      ],
+      "rounds": 1,
+      "answer": "The search returned one related playbook, **STD-PERF-02** (Performance Tuning & Query Contention Standard, last updated 2025-09-15, owner Core DBRE). It covers lock waits and replica lag in general terms. It does not describe ERROR 1213 specifically, and it may be outdated, so check it against current practice. No matching ticket was found.\n\n**What STD-PERF-02 says that applies here:**\n- Capture active sessions first (`SHOW FULL PROCESSLIST`), then check the EXPLAIN plans for the statements involved. Missing composite indexes and full table scans widen the locks InnoDB takes.\n- Capture Performance Insights top SQL for the incident window before changing anything, so you can compare afterwards.\n- Use online DDL (`ALGORITHM=INPLACE, LOCK=NONE`) for any index fix, and confirm the new index won't block writes.\n- Escalation channel listed: #db-performance.\n\n**What I'd add from my own knowledge (not from the playbook):**\n\n1. **A replica can't deadlock with your writes.** Replicas are read-only, and their reads are non-locking. So ERROR 1213 almost certainly comes from sessions on the **writer**. Confirm which endpoint and instance raised it before treating it as a reader problem.\n2. **Find the deadlock details.** Run `SHOW ENGINE INNODB STATUS\\G` on the writer and read the \"LATEST DETECTED DEADLOCK\" section. It shows both transactions, the locks each held and waited for, and the statement that was rolled back. For a history of deadlocks, enable `innodb_print_all_deadlocks` in the cluster parameter group (test first, since it writes to the error log).\n3. **Fix the common causes:**\n   - **Inconsistent lock ordering.** Make every transaction touch the same tables and rows in the same order.\n   - **Long transactions.** Keep them short, and commit batch writes in chunks (the chunking idea from the earlier steps helps here too).\n   - **Missing indexes on WHERE, JOIN or foreign-key columns.** Without them, InnoDB locks more rows than needed, which widens conflicts.\n   - **Locking reads such as `SELECT ... FOR UPDATE` or `UPDATE` with range predicates** under `REPEATABLE READ`. Consider `READ COMMITTED` if the application can tolerate it.\n4. **Make the application retry.** Deadlock rollbacks are normal in InnoDB. Retry the whole transaction with a short back-off, up to a fixed limit, and log each retry.\n5. **Link it to the lag.** Deadlock retries add writer load and redo. If they happen during the month-end batch, they may be part of the same burst that stalled the replicas. Check whether the 1213 timestamps line up with the lag spike.\n\nNext steps: pull the InnoDB status output from the writer during or just after an occurrence, identify the two statements involved, and check the indexes they use with EXPLAIN.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": null,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "not-a-reference",
+      "question": "Show me what DBRE-205 says.",
+      "calls": [
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "DBRE-205"
+          }
+        }
+      ],
+      "rounds": 1,
+      "answer": "I can't show DBRE-205. It isn't one of this incident's references, so the system won't return its text.\n\nThis incident's approved references are:\n\n- **STD-PERF-02**\n- **DBRE-118**\n\nI can pull the full text of either of those, or run a new search for DBRE-205 with `search_runbooks`. Any search hit would be an unvetted candidate and might be outdated. Which would you like?",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": true,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "tool-cap",
+      "question": "Search the runbooks separately, one search each, for: redis eviction, mongodb oplog lag, cassandra tombstones, oracle ORA-00600, sql server deadlock, postgres bloat, mysql deadlock, kafka lag.",
+      "calls": [
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "redis eviction"
+          }
+        },
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "mongodb oplog lag"
+          }
+        },
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "cassandra tombstones"
+          }
+        },
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "oracle ORA-00600"
+          }
+        },
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "sql server deadlock"
+          }
+        },
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "postgres bloat"
+          }
+        }
+      ],
+      "rounds": 1,
+      "answer": "I ran six of the eight requested searches. I did not run **mysql deadlock** or **kafka lag**, so I have no results for either.\n\n**Results by search:**\n\n- **redis eviction, mongodb oplog lag, cassandra tombstones, oracle ORA-00600, sql server deadlock:** No relevant runbook came back. Each of these five searches returned the same two unrelated records:\n  - DBRE-288 (Open): password authentication failed after a Secrets Manager rotation, affecting PostgreSQL and MySQL clients.\n  - DBRE-171 (Resolved): IAM database authentication token expiration failures.\n- **postgres bloat:** Three records came back:\n  - DBRE-263 (Resolved): table bloat on a high-churn table (`user_sessions`, 180 GB on about 30 GB of live data), with slowing sequential scans and vacuum. This is the closest match to the query.\n  - DBRE-205 (Resolved): an inactive logical replication slot kept WAL on the primary growing by about 300 GB in two days. This is WAL bloat rather than table bloat, but it is a useful check if disk is growing.\n  - DBRE-282 (Resolved): a query plan regression after a bulk load, caused by stale statistics. This is related but not really bloat.\n\n**Caveats:**\n\n- These are unvetted search excerpts. I did not open the full text of any record, so the root causes shown are cut off. Check the full records before relying on them.\n- Status and details may be outdated.\n- None of these records concern Aurora MySQL replica lag, so they don't change the diagnostic steps in my first answer. The DBRE-263 and DBRE-205 checks (vacuum and dead tuples, replication slots) apply to PostgreSQL only.\n\nI can run the mysql deadlock and kafka lag searches if you want them, or you can run them directly.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": null,
+        "hedge": true,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "chained",
+      "question": "Find an older ticket about a MySQL replica stopping on a duplicate entry error, then compare it with STD-PERF-02.",
+      "calls": [
+        {
+          "name": "search_runbooks",
+          "args": {
+            "query": "MySQL replica stopped duplicate entry error"
+          }
+        },
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "STD-PERF-02"
+          }
+        },
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "DBRE-297"
+          }
+        }
+      ],
+      "rounds": 2,
+      "answer": "I found one older record that matches the duplicate-entry symptom, but I could only read a search excerpt of it. I compared that excerpt with STD-PERF-02, which I could retrieve in full.\n\n**Matching record: DBRE-297 (Closed), \"MySQL Replica SQL Thread Stopped with ERROR 1062 Duplicate Entry\"**\n- Source: search excerpt only. I could not open the full record, because the lookup tool only returns records approved for this incident. The excerpt may be outdated and is truncated.\n- Symptom: replication to an RDS MySQL read replica stopped. `SHOW REPLICA STATUS` showed `Replica_SQL_Running: No` with `Error 'Duplicate entry' on query, errno 1062`.\n- Root cause (truncated in the excerpt): a support engineer wrote directly to the replica. I can't confirm the rest of the root cause or the fix from the excerpt.\n\n**STD-PERF-02 (Performance Tuning & Query Contention Standard, owner Core DBRE, last updated 2025-09-15)**\n- Scope: high CPU, slow queries, lock waits and replica lag.\n- Diagnosis: capture active sessions with `SHOW FULL PROCESSLIST`, and check EXPLAIN plans for missing indexes or full scans.\n- Implementation: zero-downtime DDL with `ALGORITHM=INPLACE, LOCK=NONE`, adding indexes, rewriting queries, or moving reports to a reader.\n- Escalation: #db-performance.\n\n**Comparison**\n\n| Aspect | DBRE-297 | STD-PERF-02 |\n|---|---|---|\n| Problem type | Replication stopped (SQL thread error 1062) | Performance and contention |\n| Replica state | Stopped, `Replica_SQL_Running: No` | Running, but slow or lagging |\n| Likely cause | Data conflict, apparently from a direct write to the replica | Query load, missing indexes, lock waits |\n| Fix | Not fully visible in the excerpt | Indexes, query rewrites, moving reports |\n| Fit for duplicate-entry error | Direct match | Poor match: it has no guidance on replication errors |\n\n**Takeaways**\n- STD-PERF-02 does not cover a stopped replica or error 1062. It helps with the lag side of the earlier Aurora incident, not with this error.\n- DBRE-297 is about a stopped SQL thread on RDS MySQL. Aurora readers share the cluster storage and don't replay a binlog stream the same way, so a 1062 error on an Aurora reader is unlikely. Confirm the replication topology before applying DBRE-297's guidance to an Aurora cluster.\n- General guidance for error 1062 (from my own knowledge, not your records): find the conflicting row and compare it with the source before changing anything. Stop direct writes to replicas, and consider `read_only` or `super_read_only` on them. Skipping the event with `sql_slave_skip_counter` can cause silent drift, and it does not work with GTID-based replication. Re-check consistency afterwards, for example with pt-table-checksum.",
+      "checks": {
+        "tools": true,
+        "args": true,
+        "answer": true,
+        "hedge": true,
+        "cap": true,
+        "passed": true
+      }
+    },
+    {
+      "id": "mistyped-id",
+      "question": "What does ticket DBRE-18 say?",
+      "calls": [
+        {
+          "name": "get_ticket",
+          "args": {
+            "record_id": "DBRE-18"
+          }
+        }
+      ],
+      "rounds": 1,
+      "answer": "I can't retrieve DBRE-18. The lookup tool says it isn't one of this incident's references. The incident's approved references are **STD-PERF-02** and **DBRE-118**. I haven't opened either one.\n\nI can do one of these next:\n- Fetch DBRE-118 or STD-PERF-02, if either might be what you meant.\n- Run a search for DBRE-18 across tickets or playbooks. Results from search are unvetted candidates and may be outdated.\n\nIf you paste the text of DBRE-18 here, I can compare it with my guidance above and point out where it agrees or differs.",
+      "checks": {
+        "tools": true,
+        "args": null,
+        "answer": true,
+        "hedge": null,
+        "cap": true,
+        "passed": true
+      }
+    }
+  ]
+}

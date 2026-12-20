@@ -76,6 +76,7 @@ class ConversationConfig(_Section):
     followup_mode: Literal["plain", "react"]
     agent_model: str
     max_tool_rounds: int
+    max_tool_calls: int
 
 
 class AppConfig(_Section):

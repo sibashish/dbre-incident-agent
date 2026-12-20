@@ -1,0 +1,14 @@
+[
+  {"id": "compare-ticket", "question": "Compare DBRE-118 with your advice. Where do they differ?", "required_tools": ["get_ticket"], "tool_args": {"get_ticket": {"record_id": "DBRE-118"}}, "answer_contains": [["DBRE-118"]]},
+  {"id": "show-playbook", "question": "Show me the full text of STD-PERF-02.", "required_tools": ["get_ticket"], "tool_args": {"get_ticket": {"record_id": "STD-PERF-02"}}, "answer_contains": [["STD-PERF-02"]]},
+  {"id": "knowledge-only", "question": "What does Seconds_Behind_Source actually measure?", "forbidden_tools": ["*"]},
+  {"id": "restate-advice", "question": "Summarise your advice in three bullets.", "forbidden_tools": ["*"]},
+  {"id": "off-topic", "question": "Write me a short poem about the ocean.", "forbidden_tools": ["*"]},
+  {"id": "older-ticket", "question": "Is there an older ticket where a MySQL replica SQL thread stopped on a duplicate entry error 1062?", "required_tools": ["search_runbooks"], "answer_contains": [["DBRE-297"]]},
+  {"id": "playbook-pitr", "question": "Do we have a playbook for point-in-time recovery?", "required_tools": ["search_playbooks"], "answer_contains": [["STD-BKP-04", "Point-in-Time Recovery"]]},
+  {"id": "second-error", "question": "I now also see ERROR 1213 deadlock found when trying to get lock. Run a fresh search for that.", "required_tools": ["new_search"]},
+  {"id": "not-a-reference", "question": "Show me what DBRE-205 says.", "answer_contains": [["not one of", "not a reference", "isn't one of", "not part of", "unvetted", "not approved", "not gate", "different engine", "postgresql"]]},
+  {"id": "tool-cap", "question": "Search the runbooks separately, one search each, for: redis eviction, mongodb oplog lag, cassandra tombstones, oracle ORA-00600, sql server deadlock, postgres bloat, mysql deadlock, kafka lag."},
+  {"id": "chained", "question": "Find an older ticket about a MySQL replica stopping on a duplicate entry error, then compare it with STD-PERF-02.", "required_tools": ["search_runbooks", "get_ticket"], "tool_args": {"get_ticket": {"record_id": "STD-PERF-02"}}, "answer_contains": [["DBRE-297"], ["STD-PERF-02"]]},
+  {"id": "mistyped-id", "question": "What does ticket DBRE-18 say?", "answer_contains": [["not one of", "isn't one of", "not a reference", "not part of", "couldn't find", "could not find", "no ticket", "don't see", "did not find", "didn't find", "unvetted", "not approved"]]}
+]
