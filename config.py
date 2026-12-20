@@ -71,6 +71,11 @@ class DisplayConfig(_Section):
 
 class ConversationConfig(_Section):
     max_history_messages: int
+    summarize_after: int
+    keep_last_messages: int
+    followup_mode: Literal["plain", "react"]
+    agent_model: str
+    max_tool_rounds: int
 
 
 class AppConfig(_Section):

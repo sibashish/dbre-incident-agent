@@ -22,6 +22,7 @@ from helper.vector_database_helper_gemini import (
     create_sources_table,
     create_vector_table,
     query_pg_vectors,
+    query_source_rows,
     store_pg_record,
     store_source_rows,
 )
@@ -96,6 +97,13 @@ def create_sources_store(store: StoreConfig) -> None:
 def store_sources(rows: list[dict], store: StoreConfig) -> None:
     if store.target != "pinecone":
         store_source_rows(rows, table_name=to_pg_table_name(store.sources_table, store.schema_name), db_target=store.target)
+
+
+def query_sources(doc_ids: list[str], store: StoreConfig) -> list[dict]:
+    """kb_sources rows for these records; empty with Pinecone (no registry there yet)."""
+    if store.target == "pinecone":
+        return []
+    return query_source_rows(doc_ids, table_name=to_pg_table_name(store.sources_table, store.schema_name), db_target=store.target)
 
 
 def store_record(
@@ -720,11 +728,39 @@ def verify_target_available(vectordb_type: str) -> None:
         raise
 
 
-def parse_cli_overrides(argv: list[str] | None = None) -> list[str]:
-    """Command-line flags as "section.key=value" config overrides (the last layer)."""
+def build_cli_parser(prog: str, description: str, epilog: str | None = None):
+    """The flags both entry points share; each adds its own on top."""
     import argparse
 
     parser = argparse.ArgumentParser(
+        prog=prog, description=description, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--db-target", choices=["docker", "aurora", "pinecone"], help="Vector database backend (store.target).")
+    parser.add_argument("--llm-provider", choices=["gemini", "claude"], help="LLM for the gate and answers (llm.provider). Embeddings always use Gemini.")
+    parser.add_argument("--reranker", choices=["off", "bge"], help="Cross-encoder on tickets before the gate (reranker.enabled).")
+    parser.add_argument("--web-search", action="store_true", default=None,
+                        help="Allowlisted web search for Section 2 (web_search.enabled; Claude only; the symptom is redacted first).")
+    parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE", help="Override any setting in config/default.yaml.")
+    return parser
+
+
+def to_overrides(args) -> list[str]:
+    """Parsed flags as "section.key=value" config overrides (the last layer)."""
+    overrides = []
+    if args.db_target:
+        overrides.append(f"store.target={args.db_target}")
+    if args.llm_provider:
+        overrides.append(f"llm.provider={args.llm_provider}")
+    if args.reranker:
+        overrides.append(f"reranker.enabled={'true' if args.reranker == 'bge' else 'false'}")
+    if args.web_search:
+        overrides.append("web_search.enabled=true")
+    return overrides + args.set
+
+
+def parse_cli_overrides(argv: list[str] | None = None) -> list[str]:
+    """Command-line flags as "section.key=value" config overrides (the last layer)."""
+    parser = build_cli_parser(
         prog="vectordb_rag_troubleshooting.py",
         description="Multi-Table Guardrailed RAG Troubleshooting Assistant (Docker pgvector | AWS Aurora | Pinecone Serverless). "
                     "Defaults come from config/default.yaml; environment variables and these flags override them.",
@@ -738,26 +774,8 @@ def parse_cli_overrides(argv: list[str] | None = None) -> list[str]:
             "  python vectordb_rag_troubleshooting.py --llm-provider claude --web-search  # Allowlisted web search for Section 2 (Claude only)\n"
             "  python vectordb_rag_troubleshooting.py --set retrieval.tickets.top_k=5     # Any setting in the YAML"
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--db-target", choices=["docker", "aurora", "pinecone"], help="Vector database backend (store.target).")
-    parser.add_argument("--llm-provider", choices=["gemini", "claude"], help="LLM for the gate and answers (llm.provider). Embeddings always use Gemini.")
-    parser.add_argument("--reranker", choices=["off", "bge"], help="Cross-encoder on tickets before the gate (reranker.enabled).")
-    parser.add_argument("--web-search", action="store_true", default=None,
-                        help="Allowlisted web search for Section 2 (web_search.enabled; Claude only; the symptom is redacted first).")
-    parser.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE", help="Override any setting in config/default.yaml.")
-    args = parser.parse_args(argv)
-
-    overrides = []
-    if args.db_target:
-        overrides.append(f"store.target={args.db_target}")
-    if args.llm_provider:
-        overrides.append(f"llm.provider={args.llm_provider}")
-    if args.reranker:
-        overrides.append(f"reranker.enabled={'true' if args.reranker == 'bge' else 'false'}")
-    if args.web_search:
-        overrides.append("web_search.enabled=true")
-    return overrides + args.set
+    return to_overrides(parser.parse_args(argv))
 
 
 def main(argv: list[str] | None = None) -> None:

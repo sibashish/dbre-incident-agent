@@ -172,6 +172,21 @@ def store_source_rows(rows: list[dict], table_name: str, db_url: str | None = No
         conn.commit()
 
 
+def query_source_rows(doc_ids: list[str], table_name: str, db_url: str | None = None, db_target: DbTarget | None = None) -> list[dict]:
+    """kb_sources rows for the given doc_ids (link, lifecycle, owner, updated_at)."""
+    if not doc_ids:
+        return []
+    with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT doc_id, source_system, content_type, title, url, lifecycle, owner, updated_at "
+                f"FROM {table_name} WHERE doc_id = ANY(%s) ORDER BY doc_id;",
+                (doc_ids,),
+            )
+            names = [column.name for column in cur.description]
+            return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
 def store_pg_record(
     title: str,
     content: str,

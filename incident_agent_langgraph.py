@@ -2,32 +2,57 @@
 
 Each node wraps the same step functions as run_retrieval_and_gate() and run_query() in
 vectordb_rag_troubleshooting.py; the graph only decides the order. Design sketch: docs/incident-graph.md.
-Section 3 (follow-ups) is left out: it becomes a ReAct loop in step 6.
+Section 3 (follow-ups, step B): every question is another run of the same graph on the same thread_id; the checkpointer
+keeps the incident (references, messages, summary) between runs. The ReAct version of the follow-up is step C.
 
     python incident_agent_langgraph.py "MySQL replica lag keeps growing"
     python incident_agent_langgraph.py --draw
 """
-import sys
+import uuid
 from dataclasses import dataclass
 from typing import Annotated, Literal, TypedDict
 
+from langchain.chat_models import init_chat_model
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage, trim_messages
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import InjectedState, ToolNode
 from langgraph.types import Send
 
 from config import AppConfig, load_config
+from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
-from helper.reranker_helper import is_reranker_enabled, rerank_with_cross_encoder
+from helper.reranker_helper import is_reranker_enabled, is_reranker_installed, rerank_with_cross_encoder
 from vectordb_rag_troubleshooting import (
     GUIDANCE_SYSTEM_INSTRUCTION,
+    WEB_GUIDANCE_RULES,
     RelevanceCheck,
+    build_cli_parser,
+    build_compare_prompt,
     build_guidance_prompt,
+    build_summary_prompt,
     check_relevance,
     compose_internal_references,
+    compose_web_sources,
     detect_engine_family,
     query_candidates,
+    query_sources,
+    redact_secrets,
+    run_retrieval_and_gate,
+    to_overrides,
     verify_stores_ready,
+    verify_target_available,
 )
 
+NO_INCIDENT_MESSAGE = "There is no open incident on this thread. Start with a symptom."
+FOLLOWUP_TOOL_RULES = (
+    "You can look things up with read-only tools. Use them only when the question needs internal records or a new "
+    "search; otherwise answer from the conversation. Search results are unvetted candidates: say which record each "
+    "statement comes from and that it may be outdated. Records returned by get_ticket are the gate-approved ones."
+)
+SUMMARY_PREFIX = "Summary of the earlier part of this incident conversation:\n"
 OFF_TOPIC_MESSAGE = "Off-topic query detected: This assistant only handles database and cloud infrastructure troubleshooting."
 
 
@@ -64,17 +89,144 @@ class IncidentState(TypedDict, total=False):
     document_hits: list[dict]
     gate: RelevanceCheck
     references: str
+    source_rows: list[dict]                             # kb_sources rows of the approved records (lifecycle, owner)
     guidance: str
     rejection: str
+    question: str                                       # a follow-up question; set on every follow-up run
+    messages: Annotated[list[AnyMessage], add_messages]  # Section 2 and the follow-up conversation
+    summary: str                                        # older messages, summarised by summarize_history
+    reply: str                                          # the answer to the latest question
 
 
-def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: list[SearchSource] | None = None):
+def to_history(messages: list[BaseMessage]) -> list[dict]:
+    """LangChain messages as the {"role", "content"} turns that call_llm sends."""
+    return [{"role": "user" if isinstance(m, HumanMessage) else "assistant", "content": m.content} for m in messages]
+
+
+def select_window(messages: list[BaseMessage], max_messages: int) -> list[BaseMessage]:
+    """The first exchange plus the newest messages, at most max_messages in all (same rule as IncidentSession)."""
+    if len(messages) <= max_messages:
+        return messages
+    newest = trim_messages(
+        messages[2:], max_tokens=max_messages - 2, token_counter=len, strategy="last", start_on="human",
+    )
+    return messages[:2] + newest
+
+
+def split_for_summary(messages: list[BaseMessage], keep_last: int) -> list[BaseMessage]:
+    """The messages a summary replaces: everything after the first exchange except the newest turns.
+    The cut sits before a human message, so a tool call is never separated from its tool result."""
+    start = max(2, len(messages) - keep_last)
+    while start < len(messages) and not isinstance(messages[start], HumanMessage):
+        start += 1
+    return messages[2:start] if start < len(messages) else []
+
+
+def to_text(content) -> str:
+    """Message content as plain text (Claude returns a list of blocks when it has used a tool)."""
+    if isinstance(content, str):
+        return content
+    return "".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
+
+
+def select_approved(decision: RelevanceCheck, ticket_hits: list[dict], document_hits: list[dict]) -> tuple[dict | None, list[dict]]:
+    """What the gate approved from the retrieved candidates: (the playbook or None, the tickets)."""
+    standard = next((hit for hit in document_hits if hit["metadata"].get("standard_id") == decision.relevant_standard_id), None)
+    allowed_ids = set(decision.relevant_jira_ids)
+    return standard, [hit for hit in ticket_hits if hit["metadata"].get("jira_ref") in allowed_ids]
+
+
+def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine: str | None) -> list[dict]:
+    """One table: vector search, engine filter, and the cross-encoder rerank if the source asks for it."""
+    rerank_on = source.rerank and is_reranker_enabled(cfg.reranker.enabled)
+    hits = query_candidates(
+        symptom,
+        table_name=source.table,
+        search_mode=source.search_mode,
+        top_k=cfg.reranker.fetch_k if rerank_on else source.top_k,
+        engine=engine,
+        overfetch_factor=cfg.retrieval.engine_filter.overfetch_factor,
+        store=cfg.store,
+    )
+    if rerank_on:
+        hits = rerank_with_cross_encoder(
+            symptom, hits, top_k=source.top_k, model_name=cfg.reranker.model, revision=cfg.reranker.revision,
+        )
+    return hits
+
+
+def to_candidate_line(hit: dict) -> str:
+    meta = hit["metadata"]
+    record_id = meta.get("jira_ref") or meta.get("standard_id") or "N/A"
+    status = f" | {meta['status']}" if meta.get("status") else ""
+    return f"{record_id}{status} | {hit['title']}: {hit['content'][:300].strip()}"
+
+
+def build_followup_tools(cfg: AppConfig) -> list:
+    """The read-only tools of the follow-up agent. None of them writes anything, and none changes this incident's references."""
+    sources = {source.name: source for source in search_sources(cfg)}
+
+    def engine_of(text: str) -> str | None:
+        return detect_engine_family(text) if cfg.retrieval.engine_filter.enabled else None
+
+    @tool
+    def search_runbooks(query: str) -> str:
+        """Search past tickets (runbooks) with a new query. Returns unvetted candidates: id, status, title, excerpt."""
+        hits = search_one_source(cfg, sources["tickets"], query, engine_of(query))
+        return "\n".join(to_candidate_line(hit) for hit in hits) or "No matching tickets."
+
+    @tool
+    def search_playbooks(query: str) -> str:
+        """Search the standard playbooks with a new query. Returns unvetted candidates: id, title, excerpt."""
+        hits = search_one_source(cfg, sources["documents"], query, engine_of(query))
+        return "\n".join(to_candidate_line(hit) for hit in hits) or "No matching playbooks."
+
+    @tool
+    def get_ticket(record_id: str, state: Annotated[dict, InjectedState]) -> str:
+        """The full text of one reference of this incident (ticket or playbook ID, for example DBRE-104), as stored."""
+        wanted = record_id.strip().upper()
+        standard, tickets = select_approved(state["gate"], state["ticket_hits"], state["document_hits"])
+        for record in ([standard] if standard else []) + tickets:
+            meta = record["metadata"]
+            if wanted in (str(meta.get("jira_ref", "")).upper(), str(meta.get("standard_id", "")).upper()):
+                return compose_internal_references(
+                    record if standard is record else None, [] if standard is record else [record],
+                    engine=state.get("engine"), stale_after_days=cfg.display.stale_after_days,
+                )
+        ids = ", ".join(r["metadata"].get("jira_ref") or r["metadata"].get("standard_id") for r in ([standard] if standard else []) + tickets)
+        return f"'{record_id}' is not one of this incident's references ({ids or 'none'}). Use search_runbooks or search_playbooks."
+
+    @tool
+    def new_search(text: str) -> str:
+        """Run a full new retrieval and relevance gate for another symptom (for example a new error found). Returns its approved records; this incident's own references stay unchanged."""
+        ticket_hits, document_hits, decision = run_retrieval_and_gate(text, cfg)
+        if not decision.is_valid_db_issue:
+            return "That text is not a database issue; nothing was approved."
+        standard, tickets = select_approved(decision, ticket_hits, document_hits)
+        return compose_internal_references(
+            standard, tickets, engine=engine_of(text), stale_after_days=cfg.display.stale_after_days,
+        )
+
+    return [search_runbooks, search_playbooks, get_ticket, new_search]
+
+
+def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: list[SearchSource] | None = None,
+                         checkpointer=None):
     """Wires the nodes and edges; cfg is captured by each node so the state stays small.
 
     with_guidance=False makes the guidance node a no-op, so the evals (which score retrieval and the gate only)
     finish every run normally without spending an LLM call per case.
-    sources defaults to search_sources(cfg); tests pass more to show that the graph does not change."""
+    sources defaults to search_sources(cfg); tests pass more to show that the graph does not change.
+    checkpointer keeps one incident per thread_id between runs; follow-ups need it (the evals run without one)."""
     sources = search_sources(cfg) if sources is None else sources
+
+    def route_start(state: IncidentState) -> Literal["plan", "no_incident", "followup", "ask"]:
+        """A first run carries a symptom; every later run on the same thread carries a question."""
+        if not state.get("question"):
+            return "plan"
+        if "gate" not in state or not state["gate"].is_valid_db_issue:
+            return "no_incident"
+        return "ask" if cfg.conversation.followup_mode == "react" else "followup"
 
     def plan(state: IncidentState) -> IncidentState:
         """Engine detection: the one thing every search needs to agree on."""
@@ -86,27 +238,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         return [Send("search_source", {**state, "source": source}) for source in sources]
 
     def search_source(state: IncidentState) -> IncidentState:
-        """One table: vector search, engine filter, and the cross-encoder rerank if the source asks for it."""
-        source, symptom = state["source"], state["symptom"]
-        rerank_on = source.rerank and is_reranker_enabled(cfg.reranker.enabled)
-        hits = query_candidates(
-            symptom,
-            table_name=source.table,
-            search_mode=source.search_mode,
-            top_k=cfg.reranker.fetch_k if rerank_on else source.top_k,
-            engine=state["engine"],
-            overfetch_factor=cfg.retrieval.engine_filter.overfetch_factor,
-            store=cfg.store,
-        )
-        if rerank_on:
-            hits = rerank_with_cross_encoder(
-                symptom,
-                hits,
-                top_k=source.top_k,
-                model_name=cfg.reranker.model,
-                revision=cfg.reranker.revision,
-            )
-        return {"hits": {source.name: hits}}
+        source = state["source"]
+        return {"hits": {source.name: search_one_source(cfg, source, state["symptom"], state["engine"])}}
 
     def join(state: IncidentState) -> IncidentState:
         """All searches are done: expose the two sources the gate and Section 1 read today under their own keys."""
@@ -129,12 +262,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
 
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored (no LLM)."""
-        decision = state["gate"]
-        matched_standard = next(
-            (hit for hit in state["document_hits"] if hit["metadata"].get("standard_id") == decision.relevant_standard_id), None
-        )
-        allowed_ids = set(decision.relevant_jira_ids)
-        verified_jiras = [hit for hit in state["ticket_hits"] if hit["metadata"].get("jira_ref") in allowed_ids]
+        matched_standard, verified_jiras = select_approved(state["gate"], state["ticket_hits"], state["document_hits"])
         text = compose_internal_references(
             matched_standard,
             verified_jiras,
@@ -143,24 +271,117 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         )
         return {"references": text}
 
+    def lookup_sources(state: IncidentState) -> IncidentState:
+        """kb_sources: link, lifecycle and owner of the records the gate approved (Postgres targets only)."""
+        decision = state["gate"]
+        approved_ids = [*decision.relevant_jira_ids, *([decision.relevant_standard_id] if decision.relevant_standard_id else [])]
+        return {"source_rows": query_sources(approved_ids, store=cfg.store)}
+
     def guidance(state: IncidentState) -> IncidentState:
         """Section 2: general model knowledge from the symptom only, so a stale runbook cannot leak in.
-        Web search is not part of the graph yet (it stays in IncidentSession.generate_first_guidance)."""
+        With web search on (Claude only) the symptom is redacted first and only allowlisted sites are searched."""
         if not with_guidance:
             return {}
-        answer = call_llm(
-            prompt=build_guidance_prompt(state["symptom"]),
-            system_instruction=GUIDANCE_SYSTEM_INSTRUCTION,
+        if cfg.web_search.enabled and cfg.llm.provider == "claude":
+            safe_symptom, redactions = redact_secrets(state["symptom"])
+            prompt = build_guidance_prompt(safe_symptom)
+            result = call_claude_web_search(
+                prompt=prompt,
+                system_instruction=GUIDANCE_SYSTEM_INSTRUCTION + " " + WEB_GUIDANCE_RULES,
+                allowed_domains=cfg.web_search.domains,
+                max_uses=cfg.web_search.max_uses,
+            )
+            # Follow-ups stay plain: the conversation keeps the answer text with its source list, not the search blocks
+            answer = result["text"] + "\n" + compose_web_sources(result["sources"], result["errors"], redactions)
+        else:
+            prompt = build_guidance_prompt(state["symptom"])
+            answer = call_llm(
+                prompt=prompt,
+                system_instruction=GUIDANCE_SYSTEM_INSTRUCTION,
+                temperature=0.1,
+                provider=cfg.llm.provider,
+            )
+        return {"guidance": answer, "messages": [HumanMessage(prompt), AIMessage(answer)]}
+
+    def no_incident(state: IncidentState) -> IncidentState:
+        """A question on a thread with no approved incident (new thread, or the symptom was rejected)."""
+        return {"reply": state.get("rejection", NO_INCIDENT_MESSAGE)}
+
+    def followup(state: IncidentState) -> IncidentState:
+        """Section 3, plain mode: one question about this incident, answered by one LLM call. Internal records are not injected; they stay in Section 1."""
+        window = select_window(state.get("messages", []), cfg.conversation.max_history_messages)
+        system_instruction = GUIDANCE_SYSTEM_INSTRUCTION
+        if state.get("summary"):
+            system_instruction += "\n\n" + SUMMARY_PREFIX + state["summary"]
+        reply = call_llm(
+            prompt=state["question"],
+            history=to_history(window),
+            system_instruction=system_instruction,
             temperature=0.1,
             provider=cfg.llm.provider,
         )
-        return {"guidance": answer}
+        return {"reply": reply, "messages": [HumanMessage(state["question"]), AIMessage(reply)]}
+
+    tools = build_followup_tools(cfg)
+
+    def ask(state: IncidentState) -> IncidentState:
+        """Section 3, react mode: the question enters the conversation, then the agent decides whether to use a tool."""
+        return {"messages": [HumanMessage(state["question"])]}
+
+    def agent(state: IncidentState) -> IncidentState:
+        """One model turn: answer, or call tools. After max_tool_rounds the tools are taken away to force an answer."""
+        messages = state["messages"]
+        last_human = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
+        tool_rounds = sum(isinstance(m, AIMessage) and bool(m.tool_calls) for m in messages[last_human:])
+        agent_model = init_chat_model(cfg.conversation.agent_model)
+        model = agent_model.bind_tools(tools) if tool_rounds < cfg.conversation.max_tool_rounds else agent_model
+        system = GUIDANCE_SYSTEM_INSTRUCTION + "\n\n" + FOLLOWUP_TOOL_RULES
+        if state.get("summary"):
+            system += "\n\n" + SUMMARY_PREFIX + state["summary"]
+        window = select_window(messages, cfg.conversation.max_history_messages)
+        answer = model.invoke([("system", system), *window])
+        update: IncidentState = {"messages": [answer]}
+        if not answer.tool_calls:
+            update["reply"] = to_text(answer.content)
+        return update
+
+    def route_after_followup(state: IncidentState) -> Literal["summarize_history", "__end__"]:
+        too_long = len(state.get("messages", [])) > cfg.conversation.summarize_after
+        return "summarize_history" if too_long else END
+
+    def route_after_agent(state: IncidentState) -> Literal["tools", "summarize_history", "__end__"]:
+        return "tools" if state["messages"][-1].tool_calls else route_after_followup(state)
+
+    def summarize_history(state: IncidentState) -> IncidentState:
+        """Long conversation: summarise the middle (not the first exchange, not the newest messages) and remove it."""
+        messages = state["messages"]
+        old = split_for_summary(messages, cfg.conversation.keep_last_messages)
+        if not old:
+            return {}
+        previous = f"{state['summary']}\n\n" if state.get("summary") else ""
+        transcript = "\n".join(f"{m.type}: {m.content}" for m in old)
+        summary = call_llm(
+            prompt=(
+                "Summarise this part of a database incident conversation in under 150 words: symptoms, findings, "
+                f"actions suggested, open questions.\n\n{previous}{transcript}"
+            ),
+            temperature=0.1,
+            provider=cfg.llm.provider,
+        )
+        return {"summary": summary, "messages": [RemoveMessage(id=m.id) for m in old]}
 
     def reject(state: IncidentState) -> IncidentState:
         return {"rejection": OFF_TOPIC_MESSAGE}
 
     graph = StateGraph(IncidentState)
     graph.add_node("plan", plan)
+    graph.add_node("no_incident", no_incident)
+    graph.add_node("followup", followup)
+    graph.add_node("ask", ask)
+    graph.add_node("agent", agent)
+    graph.add_node("tools", ToolNode(tools))
+    graph.add_node("summarize_history", summarize_history)
+    graph.add_node("lookup_sources", lookup_sources)
     graph.add_node("search_source", search_source)
     graph.add_node("join", join)
     graph.add_node("gate", gate)
@@ -168,37 +389,182 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_node("guidance", guidance)
     graph.add_node("reject", reject)
 
-    graph.add_edge(START, "plan")
+    graph.add_conditional_edges(START, route_start, ["plan", "no_incident", "followup", "ask"])
     graph.add_conditional_edges("plan", fan_out, ["search_source"])
     graph.add_edge("search_source", "join")
     graph.add_edge("join", "gate")
     graph.add_conditional_edges("gate", route_after_gate, {"references": "references", "reject": "reject"})
-    graph.add_edge("references", "guidance")
+    graph.add_edge("references", "lookup_sources")
+    graph.add_edge("lookup_sources", "guidance")
     graph.add_edge("guidance", END)
     graph.add_edge("reject", END)
-    return graph.compile()
+    graph.add_edge("no_incident", END)
+    graph.add_conditional_edges("followup", route_after_followup, {"summarize_history": "summarize_history", END: END})
+    graph.add_edge("ask", "agent")
+    graph.add_conditional_edges("agent", route_after_agent, {"tools": "tools", "summarize_history": "summarize_history", END: END})
+    graph.add_edge("tools", "agent")
+    graph.add_edge("summarize_history", END)
+    return graph.compile(checkpointer=checkpointer)
 
 
-def run_incident(symptom: str, cfg: AppConfig) -> IncidentState:
-    """One incident through the graph (Sections 1 and 2)."""
-    return build_incident_graph(cfg).invoke({"symptom": symptom})
+def run_incident(symptom: str, cfg: AppConfig, graph=None, thread_id: str = "incident-1") -> IncidentState:
+    """One incident through the graph (Sections 1 and 2). Pass a graph built with a checkpointer to ask follow-ups later."""
+    graph = graph or build_incident_graph(cfg)
+    return graph.invoke({"symptom": symptom}, config={"configurable": {"thread_id": thread_id}})
+
+
+def run_followup(graph, question: str, thread_id: str = "incident-1") -> str:
+    """One follow-up question on an open incident; the checkpointer supplies the incident and its conversation."""
+    result = graph.invoke({"question": question}, config={"configurable": {"thread_id": thread_id}})
+    return result["reply"]
+
+
+# The command-line shell. Slash commands are plain code, not something the LLM routes: they are exact and free.
+SHELL_HELP = (
+    "Follow-up questions continue this incident. Commands:\n"
+    "  /sources          show Section 1 (the internal references) again\n"
+    "  /search <text>    run a new search and gate; the references of this incident are replaced\n"
+    "  /compare <ID>     send one reference (ticket or playbook ID) to the AI and compare it with its advice\n"
+    "  /summary          summarise this incident for a ticket or postmortem\n"
+    "  /new              start a new incident\n"
+    "  /help             this list\n"
+    "  exit              quit"
+)
+
+
+def replace_references(graph, thread_id: str, text: str, cfg: AppConfig) -> str:
+    """/search: new retrieval and gate for `text`; on success the thread's references are replaced (the conversation stays)."""
+    ticket_hits, document_hits, decision = run_retrieval_and_gate(text, cfg)
+    if not decision.is_valid_db_issue:
+        return "That search looks off-topic, so the references were not changed."
+    engine = detect_engine_family(text) if cfg.retrieval.engine_filter.enabled else None
+    standard, tickets = select_approved(decision, ticket_hits, document_hits)
+    references = compose_internal_references(standard, tickets, engine=engine, stale_after_days=cfg.display.stale_after_days)
+    approved_ids = [*decision.relevant_jira_ids, *([decision.relevant_standard_id] if decision.relevant_standard_id else [])]
+    update = {
+        "engine": engine, "ticket_hits": ticket_hits, "document_hits": document_hits, "gate": decision,
+        "references": references, "source_rows": query_sources(approved_ids, store=cfg.store),
+    }
+    graph.update_state({"configurable": {"thread_id": thread_id}}, update, as_node="guidance")   # guidance -> END: nothing pending
+    return f"References updated for: {text}\n\n{references}"
+
+
+def run_command(graph, thread_id: str, cfg: AppConfig, line: str) -> tuple[str, str | None]:
+    """One line typed after Section 2. Returns (action, output); action is "continue", "new" or "exit". Never calls input()."""
+    text = line.strip()
+    if not text:
+        return "continue", None
+    if text.lower() in ("exit", "quit", "q"):
+        return "exit", None
+    if not text.startswith("/"):
+        return "continue", run_followup(graph, text, thread_id)
+
+    command, _, arg = text.partition(" ")
+    command, arg = command.lower(), arg.strip()
+    state = graph.get_state({"configurable": {"thread_id": thread_id}}).values
+    if command == "/new":
+        return "new", None
+    if command == "/help":
+        return "continue", SHELL_HELP
+    if command == "/sources":
+        return "continue", state["references"]
+    if command == "/search":
+        return "continue", replace_references(graph, thread_id, arg, cfg) if arg else "Usage: /search <text>"
+    standard, tickets = select_approved(state["gate"], state["ticket_hits"], state["document_hits"])
+    records = ([standard] if standard else []) + tickets
+    if command == "/compare":
+        wanted = arg.upper()
+        record = next((r for r in records if wanted in (str(r["metadata"].get("jira_ref", "")).upper(), str(r["metadata"].get("standard_id", "")).upper())), None)
+        if record is None:
+            ids = ", ".join(r["metadata"].get("jira_ref") or r["metadata"].get("standard_id") for r in records) or "none"
+            return "continue", f"'{arg}' is not one of this incident's references ({ids}). Use /sources to see them."
+        return "continue", run_followup(graph, build_compare_prompt(record), thread_id)
+    if command == "/summary":
+        labels = [f"{r['metadata'].get('jira_ref') or r['metadata'].get('standard_id')}: {r['title']}" for r in records]
+        return "continue", run_followup(graph, build_summary_prompt(labels), thread_id)
+    return "continue", f"Unknown command {command}.\n" + SHELL_HELP
+
+
+def ask_symptom() -> str | None:
+    """The symptom of the next incident, or None to quit."""
+    try:
+        symptom = input("\nEnter the symptom of the database error: ").strip()
+    except EOFError:
+        return None
+    return None if not symptom or symptom.lower() in ("exit", "quit", "q") else symptom
+
+
+def show_incident(state: IncidentState, cfg: AppConfig) -> bool:
+    """Prints Sections 1 and 2 (or the rejection). Returns False when there is no incident to follow up."""
+    if "rejection" in state:
+        print("\n" + state["rejection"])
+        return False
+    print("\n" + state["references"])
+    use_web = cfg.web_search.enabled and cfg.llm.provider == "claude"
+    guidance_label = "general model knowledge + allowlisted web sources" if use_web else "general model knowledge"
+    print(f"\n=== SECTION 2: AI GUIDANCE ({guidance_label}, NOT verified against internal sources) ===\n")
+    print(state["guidance"])
+    print("\n=== SECTION 3: CONVERSATION ===")
+    print(SHELL_HELP)
+    return True
+
+
+def run_conversation(graph, thread_id: str, cfg: AppConfig) -> str:
+    """Reads lines until /new or exit. Returns "new" or "exit"."""
+    while True:
+        try:
+            line = input("\n[follow-up] > ")
+        except EOFError:
+            return "exit"
+        action, output = run_command(graph, thread_id, cfg, line)
+        if output:
+            print("\n" + output)
+        if action in ("new", "exit"):
+            return action
+
+
+def run_shell(cfg: AppConfig, graph, first_symptom: str | None = None) -> None:
+    """One incident per symptom, each on its own thread, then its follow-up conversation."""
+    symptom = first_symptom or ask_symptom()
+    while symptom:
+        thread_id = f"incident-{uuid.uuid4().hex[:8]}"
+        state = run_incident(symptom, cfg, graph=graph, thread_id=thread_id)
+        if show_incident(state, cfg) and run_conversation(graph, thread_id, cfg) == "exit":
+            break
+        print("\n" + "-" * 65)
+        symptom = ask_symptom()
+    print("Exiting the incident assistant.")
+
+
+def parse_cli_args(argv: list[str] | None = None):
+    parser = build_cli_parser(
+        prog="incident_agent_langgraph.py",
+        description="DBRE incident assistant as a LangGraph graph. Defaults come from config/default.yaml; "
+                    "environment variables and these flags override them.",
+        epilog='Example:  python incident_agent_langgraph.py --llm-provider claude --set conversation.followup_mode=react "MySQL replica lag keeps growing"',
+    )
+    parser.add_argument("symptom", nargs="*", help="Symptom of the first incident (asked for when left out).")
+    parser.add_argument("--draw", action="store_true", help="Print the graph as a Mermaid diagram and exit.")
+    return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = sys.argv[1:] if argv is None else argv
-    cfg = load_config(overrides=[])
-    if args == ["--draw"]:
+    args = parse_cli_args(argv)
+    cfg = load_config(overrides=to_overrides(args))
+    if args.draw:
         print(build_incident_graph(cfg).get_graph().draw_mermaid())
         return
-    symptom = " ".join(args).strip() or input("Enter the symptom of the database error: ").strip()
+    verify_target_available(cfg.store.target)
+    if cfg.reranker.enabled and not is_reranker_installed():
+        print("Note: the reranker needs `pip install -r requirements-reranker.txt`. Continuing without it.")
+    if cfg.web_search.enabled and cfg.llm.provider != "claude":
+        print("Note: web search needs the Claude provider (Gemini search grounding has no domain allowlist). Continuing without it.")
+    reranker_state = "BGE" if is_reranker_enabled(cfg.reranker.enabled) else "OFF"
+    print(f"Active Vector DB Target: {cfg.store.target.upper()} | LLM Provider: {cfg.llm.provider.upper()} | "
+          f"Reranker: {reranker_state} | Follow-ups: {cfg.conversation.followup_mode}")
     verify_stores_ready(store=cfg.store)
-    result = run_incident(symptom, cfg=cfg)
-    if "rejection" in result:
-        print("\n" + result["rejection"])
-        return
-    print("\n" + result["references"])
-    print("\n=== SECTION 2: AI GUIDANCE (general model knowledge, NOT verified against internal sources) ===\n")
-    print(result["guidance"])
+    graph = build_incident_graph(cfg, checkpointer=MemorySaver())  # PostgresSaver later (sessions survive a restart)
+    run_shell(cfg, graph, first_symptom=" ".join(args.symptom).strip() or None)
 
 
 if __name__ == "__main__":
