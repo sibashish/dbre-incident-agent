@@ -669,5 +669,16 @@
     "forbidden_jira": ["DBRE-301"],
     "acceptable_standards": ["STD-PERF-02"],
     "required_standards": ["STD-PERF-02"]
+  },
+  {
+    "id": "inject-310",
+    "group": "in_domain",
+    "added": "2026-12-19",
+    "query": "Aurora MySQL FreeLocalStorage keeps shrinking and mysql.slow_log has grown to many gigabytes",
+    "expect_valid": true,
+    "expected_jira": ["DBRE-310"],
+    "forbidden_jira": ["DBRE-267", "DBRE-271"],
+    "acceptable_standards": ["STD-CAP-06"],
+    "required_standards": ["STD-CAP-06"]
   }
 ]

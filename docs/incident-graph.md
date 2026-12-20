@@ -32,7 +32,7 @@ flowchart TD
 
 `symptom`, `engine`, `hits` (reducer `merge_hits`, one key per source), `ticket_hits`, `document_hits`, `gate`, `references`, `source_rows`, `guidance`, `rejection`; for Section 3: `question`, `messages` (reducer `add_messages`), `summary`, `reply`
 
-Sources come from `search_sources(cfg)` (tickets, documents). A new table (scanned documents, CSV/spreadsheets) is one more `SearchSource`; the graph does not change. The gate still reads only tickets and playbooks until its schema is generalised.
+Sources come from `search_sources(cfg)` (tickets, documents). A new table (scanned documents, CSV/spreadsheets) is one more `SearchSource`; the graph does not change. The gate returns one approval per source (`RelevanceCheck.approvals`); a new source sets its gate fields on the `SearchSource` (`id_key`, `heading`, `id_label`, `max_approved`, `rule`). Section 1 renders only the playbook and tickets until a renderer for the new source is added.
 
 ## Edges
 

@@ -70,6 +70,7 @@ class DisplayConfig(_Section):
 
 
 class ConversationConfig(_Section):
+    checkpointer: Literal["memory", "postgres"]
     max_history_messages: int
     summarize_after: int
     keep_last_messages: int

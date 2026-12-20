@@ -14,6 +14,8 @@ idna==3.20
 langsmith==0.16.10
 pgvector==0.5.1
 psycopg==3.3.9
+psycopg-pool==3.3.4
+langgraph-checkpoint-postgres==3.3.0   # PostgresSaver: incidents survive a restart (conversation.checkpointer: postgres)
 psycopg-binary==3.3.9
 pyasn1==0.6.5
 pyasn1_modules==0.4.2

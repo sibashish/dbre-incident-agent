@@ -10,7 +10,7 @@ os.environ.setdefault("GEMINI_API_KEY", "unused-in-unit-tests")  # the Gemini cl
 from config import load_config  # noqa: E402
 from vectordb_rag_troubleshooting import (  # noqa: E402
     IncidentSession,
-    RelevanceCheck,
+    to_relevance_check,
     detect_engine_family,
     filter_by_engine,
     detect_stale_records,
@@ -95,7 +95,7 @@ def test_search_replaces_references():
     other = {**TICKET, "metadata": {**TICKET["metadata"], "jira_ref": "DBRE-118"}, "title": "Replica lag"}
 
     def fake_search(text, **kwargs):
-        return [other], [], RelevanceCheck(is_valid_db_issue=True, relevant_standard_id=None, relevant_jira_ids=["DBRE-118"])
+        return [other], [], to_relevance_check(True, tickets=["DBRE-118"])
 
     session, _ = make_session(search=fake_search)
     _, output = session.route_input("/search Aurora MySQL replica lag")
@@ -106,7 +106,7 @@ def test_search_replaces_references():
 
 def test_off_topic_search_keeps_references():
     def fake_search(text, **kwargs):
-        return [], [], RelevanceCheck(is_valid_db_issue=False, relevant_standard_id=None, relevant_jira_ids=[])
+        return [], [], to_relevance_check(False, tickets=[])
 
     session, _ = make_session(search=fake_search)
     _, output = session.route_input("/search pizza recipe")

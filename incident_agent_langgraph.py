@@ -9,26 +9,26 @@ keeps the incident (references, messages, summary) between runs. The ReAct versi
     python incident_agent_langgraph.py --draw
 """
 import uuid
-from dataclasses import dataclass
 from typing import Annotated, Literal, TypedDict
 
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage, trim_messages
 from langchain_core.tools import tool
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import InjectedState, ToolNode
 from langgraph.types import Send
 
 from config import AppConfig, load_config
+from helper.checkpoint_helper import build_checkpointer
 from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
-from helper.reranker_helper import is_reranker_enabled, is_reranker_installed, rerank_with_cross_encoder
+from helper.reranker_helper import is_reranker_enabled, is_reranker_installed
 from vectordb_rag_troubleshooting import (
     GUIDANCE_SYSTEM_INSTRUCTION,
     WEB_GUIDANCE_RULES,
     RelevanceCheck,
+    SearchSource,
     build_cli_parser,
     build_compare_prompt,
     build_guidance_prompt,
@@ -37,11 +37,15 @@ from vectordb_rag_troubleshooting import (
     compose_internal_references,
     compose_web_sources,
     detect_engine_family,
-    query_candidates,
     query_sources,
     redact_secrets,
-    run_retrieval_and_gate,
+    run_search_and_gate,
+    search_one_source,
+    search_sources,
+    select_approved,
+    UNTRUSTED_NOTE,
     to_overrides,
+    to_untrusted_block,
     verify_stores_ready,
     verify_target_available,
 )
@@ -52,7 +56,7 @@ FOLLOWUP_TOOL_RULES = (
     "search; otherwise answer from the conversation. Search results are unvetted candidates: say which record each "
     "statement comes from and that it may be outdated. Records returned by get_ticket are the gate-approved ones. "
     "The first answer in this conversation was told not to cite ticket numbers; that applied to it only. In follow-ups, "
-    "always name the ID of every record you mention."
+    "always name the ID of every record you mention. " + UNTRUSTED_NOTE
 )
 TOOL_BUDGET_SPENT_NOTE = (
     "Your tool budget for this question is used up. Answer now from the results above, and say plainly which of the "
@@ -61,24 +65,6 @@ TOOL_BUDGET_SPENT_NOTE = (
 EMPTY_ANSWER_MESSAGE = "I could not finish this lookup within the tool budget. Ask again with a narrower question."
 SUMMARY_PREFIX = "Summary of the earlier part of this incident conversation:\n"
 OFF_TOPIC_MESSAGE = "Off-topic query detected: This assistant only handles database and cloud infrastructure troubleshooting."
-
-
-@dataclass(frozen=True)
-class SearchSource:
-    """One searchable table. The graph runs one parallel search per entry, so a new table is a new entry here."""
-    name: str                # key in IncidentState.hits
-    table: str
-    search_mode: str
-    top_k: int
-    rerank: bool = False     # cross-encoder over an over-fetched candidate list (needs reranker.fetch_k >= top_k)
-
-
-def search_sources(cfg: AppConfig) -> list[SearchSource]:
-    """Tickets and playbooks today; scanned documents and CSV/spreadsheet tables become more entries."""
-    return [
-        SearchSource("tickets", cfg.store.tickets_table, cfg.retrieval.tickets.search_mode, cfg.retrieval.tickets.top_k, rerank=True),
-        SearchSource("documents", cfg.store.documents_table, cfg.retrieval.documents.search_mode, cfg.retrieval.documents.top_k),
-    ]
 
 
 def merge_hits(current: dict[str, list[dict]], new: dict[str, list[dict]]) -> dict[str, list[dict]]:
@@ -163,30 +149,9 @@ def to_text(content) -> str:
     return "".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
 
 
-def select_approved(decision: RelevanceCheck, ticket_hits: list[dict], document_hits: list[dict]) -> tuple[dict | None, list[dict]]:
-    """What the gate approved from the retrieved candidates: (the playbook or None, the tickets)."""
-    standard = next((hit for hit in document_hits if hit["metadata"].get("standard_id") == decision.relevant_standard_id), None)
-    allowed_ids = set(decision.relevant_jira_ids)
-    return standard, [hit for hit in ticket_hits if hit["metadata"].get("jira_ref") in allowed_ids]
-
-
-def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine: str | None) -> list[dict]:
-    """One table: vector search, engine filter, and the cross-encoder rerank if the source asks for it."""
-    rerank_on = source.rerank and is_reranker_enabled(cfg.reranker.enabled)
-    hits = query_candidates(
-        symptom,
-        table_name=source.table,
-        search_mode=source.search_mode,
-        top_k=cfg.reranker.fetch_k if rerank_on else source.top_k,
-        engine=engine,
-        overfetch_factor=cfg.retrieval.engine_filter.overfetch_factor,
-        store=cfg.store,
-    )
-    if rerank_on:
-        hits = rerank_with_cross_encoder(
-            symptom, hits, top_k=source.top_k, model_name=cfg.reranker.model, revision=cfg.reranker.revision,
-        )
-    return hits
+def split_approved(approved: dict[str, list[dict]]) -> tuple[dict | None, list[dict]]:
+    """Section 1 shows the playbook and the tickets: (the approved playbook or None, the approved tickets)."""
+    return next(iter(approved.get("documents", [])), None), approved.get("tickets", [])
 
 
 def to_candidate_line(hit: dict) -> str:
@@ -198,7 +163,8 @@ def to_candidate_line(hit: dict) -> str:
 
 def build_followup_tools(cfg: AppConfig) -> list:
     """The read-only tools of the follow-up agent. None of them writes anything, and none changes this incident's references."""
-    sources = {source.name: source for source in search_sources(cfg)}
+    sources_list = search_sources(cfg)
+    sources = {source.name: source for source in sources_list}
 
     def engine_of(text: str) -> str | None:
         return detect_engine_family(text) if cfg.retrieval.engine_filter.enabled else None
@@ -207,39 +173,39 @@ def build_followup_tools(cfg: AppConfig) -> list:
     def search_runbooks(query: str) -> str:
         """Search past tickets (runbooks) with a new query. Returns unvetted candidates: id, status, title, excerpt."""
         hits = search_one_source(cfg, sources["tickets"], query, engine_of(query))
-        return "\n".join(to_candidate_line(hit) for hit in hits) or "No matching tickets."
+        return to_untrusted_block("\n".join(to_candidate_line(hit) for hit in hits)) if hits else "No matching tickets."
 
     @tool
     def search_playbooks(query: str) -> str:
         """Search the standard playbooks with a new query. Returns unvetted candidates: id, title, excerpt."""
         hits = search_one_source(cfg, sources["documents"], query, engine_of(query))
-        return "\n".join(to_candidate_line(hit) for hit in hits) or "No matching playbooks."
+        return to_untrusted_block("\n".join(to_candidate_line(hit) for hit in hits)) if hits else "No matching playbooks."
 
     @tool
     def get_ticket(record_id: str, state: Annotated[dict, InjectedState]) -> str:
         """The full text of one reference of this incident (ticket or playbook ID, for example DBRE-104), as stored."""
         wanted = record_id.strip().upper()
-        standard, tickets = select_approved(state["gate"], state["ticket_hits"], state["document_hits"])
+        standard, tickets = split_approved(select_approved(state["gate"], sources_list, state["hits"]))
         for record in ([standard] if standard else []) + tickets:
             meta = record["metadata"]
             if wanted in (str(meta.get("jira_ref", "")).upper(), str(meta.get("standard_id", "")).upper()):
-                return compose_internal_references(
+                return to_untrusted_block(compose_internal_references(
                     record if standard is record else None, [] if standard is record else [record],
                     engine=state.get("engine"), stale_after_days=cfg.display.stale_after_days,
-                )
+                ))
         ids = ", ".join(r["metadata"].get("jira_ref") or r["metadata"].get("standard_id") for r in ([standard] if standard else []) + tickets)
         return f"'{record_id}' is not one of this incident's references ({ids or 'none'}). Use search_runbooks or search_playbooks."
 
     @tool
     def new_search(text: str) -> str:
         """Run a full new retrieval and relevance gate for another symptom (for example a new error found). Returns its approved records; this incident's own references stay unchanged."""
-        ticket_hits, document_hits, decision = run_retrieval_and_gate(text, cfg)
+        hits, decision = run_search_and_gate(text, cfg)
         if not decision.is_valid_db_issue:
             return "That text is not a database issue; nothing was approved."
-        standard, tickets = select_approved(decision, ticket_hits, document_hits)
-        return compose_internal_references(
+        standard, tickets = split_approved(select_approved(decision, sources_list, hits))
+        return to_untrusted_block(compose_internal_references(
             standard, tickets, engine=engine_of(text), stale_after_days=cfg.display.stale_after_days,
-        )
+        ))
 
     return [search_runbooks, search_playbooks, get_ticket, new_search]
 
@@ -283,8 +249,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         """RelevanceCheck: database issue or not, which tickets solve it, at most one playbook."""
         decision = check_relevance(
             state["symptom"],
-            ticket_hits=state["ticket_hits"],
-            document_hits=state["document_hits"],
+            sources=sources,
+            hits=state["hits"],
             implementation=cfg.gate.implementation,
             langchain_model=cfg.gate.langchain_model,
             llm_provider=cfg.llm.provider,
@@ -296,7 +262,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
 
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored (no LLM)."""
-        matched_standard, verified_jiras = select_approved(state["gate"], state["ticket_hits"], state["document_hits"])
+        matched_standard, verified_jiras = split_approved(select_approved(state["gate"], sources, state["hits"]))
         text = compose_internal_references(
             matched_standard,
             verified_jiras,
@@ -307,9 +273,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
 
     def lookup_sources(state: IncidentState) -> IncidentState:
         """kb_sources: link, lifecycle and owner of the records the gate approved (Postgres targets only)."""
-        decision = state["gate"]
-        approved_ids = [*decision.relevant_jira_ids, *([decision.relevant_standard_id] if decision.relevant_standard_id else [])]
-        return {"source_rows": query_sources(approved_ids, store=cfg.store)}
+        return {"source_rows": query_sources(state["gate"].all_ids(), store=cfg.store)}
 
     def guidance(state: IncidentState) -> IncidentState:
         """Section 2: general model knowledge from the symptom only, so a stale runbook cannot leak in.
@@ -473,16 +437,15 @@ SHELL_HELP = (
 
 def replace_references(graph, thread_id: str, text: str, cfg: AppConfig) -> str:
     """/search: new retrieval and gate for `text`; on success the thread's references are replaced (the conversation stays)."""
-    ticket_hits, document_hits, decision = run_retrieval_and_gate(text, cfg)
+    hits, decision = run_search_and_gate(text, cfg)
     if not decision.is_valid_db_issue:
         return "That search looks off-topic, so the references were not changed."
     engine = detect_engine_family(text) if cfg.retrieval.engine_filter.enabled else None
-    standard, tickets = select_approved(decision, ticket_hits, document_hits)
+    standard, tickets = split_approved(select_approved(decision, search_sources(cfg), hits))
     references = compose_internal_references(standard, tickets, engine=engine, stale_after_days=cfg.display.stale_after_days)
-    approved_ids = [*decision.relevant_jira_ids, *([decision.relevant_standard_id] if decision.relevant_standard_id else [])]
     update = {
-        "engine": engine, "ticket_hits": ticket_hits, "document_hits": document_hits, "gate": decision,
-        "references": references, "source_rows": query_sources(approved_ids, store=cfg.store),
+        "engine": engine, "hits": hits, "ticket_hits": hits.get("tickets", []), "document_hits": hits.get("documents", []),
+        "gate": decision, "references": references, "source_rows": query_sources(decision.all_ids(), store=cfg.store),
     }
     graph.update_state({"configurable": {"thread_id": thread_id}}, update, as_node="guidance")   # guidance -> END: nothing pending
     return f"References updated for: {text}\n\n{references}"
@@ -509,7 +472,7 @@ def run_command(graph, thread_id: str, cfg: AppConfig, line: str) -> tuple[str, 
         return "continue", state["references"]
     if command == "/search":
         return "continue", replace_references(graph, thread_id, arg, cfg) if arg else "Usage: /search <text>"
-    standard, tickets = select_approved(state["gate"], state["ticket_hits"], state["document_hits"])
+    standard, tickets = split_approved(select_approved(state["gate"], search_sources(cfg), state["hits"]))
     records = ([standard] if standard else []) + tickets
     if command == "/compare":
         wanted = arg.upper()
@@ -562,11 +525,23 @@ def run_conversation(graph, thread_id: str, cfg: AppConfig) -> str:
             return action
 
 
-def run_shell(cfg: AppConfig, graph, first_symptom: str | None = None) -> None:
-    """One incident per symptom, each on its own thread, then its follow-up conversation."""
-    symptom = first_symptom or ask_symptom()
+def run_shell(cfg: AppConfig, graph, first_symptom: str | None = None, resume_thread: str | None = None) -> None:
+    """One incident per symptom, each on its own thread, then its follow-up conversation.
+    resume_thread reopens an incident saved by the postgres checkpointer instead of starting a new one."""
+    if resume_thread:
+        saved = graph.get_state({"configurable": {"thread_id": resume_thread}}).values
+        if not saved:
+            print(f"No saved incident named {resume_thread} (conversation.checkpointer must be postgres).")
+            return
+        if show_incident(saved, cfg) and run_conversation(graph, resume_thread, cfg) == "exit":
+            print("Exiting the incident assistant.")
+            return
+        print("\n" + "-" * 65)
+    symptom = None if resume_thread else first_symptom
+    symptom = symptom or ask_symptom()
     while symptom:
         thread_id = f"incident-{uuid.uuid4().hex[:8]}"
+        print(f"Incident thread: {thread_id} (reopen later with --resume {thread_id} and conversation.checkpointer=postgres)")
         state = run_incident(symptom, cfg, graph=graph, thread_id=thread_id)
         if show_incident(state, cfg) and run_conversation(graph, thread_id, cfg) == "exit":
             break
@@ -584,6 +559,7 @@ def parse_cli_args(argv: list[str] | None = None):
     )
     parser.add_argument("symptom", nargs="*", help="Symptom of the first incident (asked for when left out).")
     parser.add_argument("--draw", action="store_true", help="Print the graph as a Mermaid diagram and exit.")
+    parser.add_argument("--resume", metavar="THREAD", help="Reopen a saved incident (needs --set conversation.checkpointer=postgres).")
     return parser.parse_args(argv)
 
 
@@ -600,10 +576,10 @@ def main(argv: list[str] | None = None) -> None:
         print("Note: web search needs the Claude provider (Gemini search grounding has no domain allowlist). Continuing without it.")
     reranker_state = "BGE" if is_reranker_enabled(cfg.reranker.enabled) else "OFF"
     print(f"Active Vector DB Target: {cfg.store.target.upper()} | LLM Provider: {cfg.llm.provider.upper()} | "
-          f"Reranker: {reranker_state} | Follow-ups: {cfg.conversation.followup_mode}")
+          f"Reranker: {reranker_state} | Follow-ups: {cfg.conversation.followup_mode} | Checkpointer: {cfg.conversation.checkpointer}")
     verify_stores_ready(store=cfg.store)
-    graph = build_incident_graph(cfg, checkpointer=MemorySaver())  # PostgresSaver later (sessions survive a restart)
-    run_shell(cfg, graph, first_symptom=" ".join(args.symptom).strip() or None)
+    graph = build_incident_graph(cfg, checkpointer=build_checkpointer(cfg))
+    run_shell(cfg, graph, first_symptom=" ".join(args.symptom).strip() or None, resume_thread=args.resume)
 
 
 if __name__ == "__main__":

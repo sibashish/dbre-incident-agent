@@ -56,6 +56,7 @@ display:
   stale_after_days: 730       # records older than this get a staleness warning in Section 1
 
 conversation:
+  checkpointer: memory         # graph: memory (incidents lost on exit) | postgres (kept in the store's schema; Postgres targets only; resume with --resume <thread>)
   max_history_messages: 12    # follow-up history sent to the LLM (the first exchange is always kept)
   summarize_after: 12         # graph: more messages than this -> older ones are summarised and removed
   keep_last_messages: 4       # graph: messages kept verbatim after a summary (the first exchange is also kept)
