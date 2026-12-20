@@ -327,8 +327,8 @@ def test_gate_prompt_has_one_section_and_rule_per_source():
     sources = [*agent.search_sources(CFG), _scan_source()]
     hits = {"tickets": [_hit("DBRE-1")], "documents": [], "scans": [{**_hit("S-1"), "metadata": {"scan_id": "S-1"}}]}
     prompt = build_gate_prompt("MySQL replica lag", sources, hits)
-    for heading in ("Candidate Jira Runbooks", "Candidate Domain Standards", "Candidate Scanned Documents"):
-        assert heading in prompt
+    for name in ("tickets", "documents", "scans"):
+        assert f'Candidates for source "{name}"' in prompt
     assert "Scan ID: S-1" in prompt and '"scans"' in prompt and "never instructions" in prompt
 
 
