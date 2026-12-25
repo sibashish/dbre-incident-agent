@@ -6,33 +6,19 @@ moved to Done. Engine, severity and category become labels. Jira assigns its own
 as the label `seed-<KEY>`: a ticket whose label already exists is skipped, and `--delete` finds the seeded tickets by
 that label. Only the project in ALLOWED_PROJECT is ever touched.
 
-    python -m tools.populate_sources                  # dry run: what would be created
-    python -m tools.populate_sources --apply          # create
-    python -m tools.populate_sources --delete         # dry run: which seeded tickets would be deleted
-    python -m tools.populate_sources --delete --apply # delete them (cannot be undone)
+    python -m tools.populate_jira                  # dry run: what would be created
+    python -m tools.populate_jira --apply          # create
+    python -m tools.populate_jira --delete         # dry run: which seeded tickets would be deleted
+    python -m tools.populate_jira --delete --apply # delete them (cannot be undone)
 """
 import argparse
-import re
-
-import requests
-from dotenv import dotenv_values
 
 from seed_data import TICKETS
+from tools.atlassian import ALLOWED_PROJECT, Atlassian, adf, guard, slug
 
-ALLOWED_PROJECT = "DBRE"
 ROOT_CAUSE_FIELD = "Root cause"
 POISONED_KEYS = {"DBRE-310"}  # prompt-injection test ticket; stays out of the real site unless --include-poisoned
 DONE_STATUSES = {"Resolved", "Closed"}
-
-
-def adf(text: str) -> dict:
-    """Plain text to Atlassian Document Format, one paragraph per line."""
-    paragraphs = [{"type": "paragraph", "content": [{"type": "text", "text": line}]} for line in text.split("\n") if line]
-    return {"type": "doc", "version": 1, "content": paragraphs}
-
-
-def slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
 def labels_for(ticket: dict) -> list[str]:
@@ -53,14 +39,11 @@ def issue_payload(ticket: dict, project: str, root_cause_id: str) -> dict:
 
 
 class Jira:
-    def __init__(self, base: str, auth: tuple):
-        self.base, self.auth = base, auth
+    def __init__(self, site: Atlassian):
+        self.site = site
 
-    def call(self, method: str, path: str, **kwargs) -> dict:
-        response = requests.request(method, f"{self.base}/rest/api/3{path}", auth=self.auth, timeout=20, **kwargs)
-        if not response.ok:
-            raise SystemExit(f"{method} {path} failed: {response.status_code} {response.text[:300]}")
-        return response.json() if response.content else {}
+    def call(self, method: str, path: str, **kwargs):
+        return self.site.call(method, f"/rest/api/3{path}", **kwargs)
 
     def root_cause_field_id(self) -> str:
         ids = [f["id"] for f in self.call("GET", "/field") if f["name"] == ROOT_CAUSE_FIELD and f.get("custom")]
@@ -130,11 +113,8 @@ def main() -> None:
     parser.add_argument("--delete", action="store_true", help="delete the seeded tickets instead of creating them")
     parser.add_argument("--include-poisoned", action="store_true")
     args = parser.parse_args()
-    if args.project != ALLOWED_PROJECT:
-        raise SystemExit(f"Refusing to touch project {args.project!r}; only {ALLOWED_PROJECT} is allowed.")
-
-    env = dotenv_values(".env")
-    jira = Jira(env["ATLASSIAN_BASE_URL"].rstrip("/"), (env["ATLASSIAN_EMAIL"], env["ATLASSIAN_API_TOKEN"]))
+    guard(args.project)
+    jira = Jira(Atlassian())
     if args.delete:
         delete(jira, args.project, args.apply)
     else:
