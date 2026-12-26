@@ -2,11 +2,11 @@
 from datetime import datetime
 
 import ingestion
-from chunking.strategies import ChunkConfig
 from config import load_config
 from sources.base import SourceDocument, Tenant
 
-STORE = load_config().store
+CFG = load_config()
+STORE = CFG.store
 TENANT = Tenant("acme", "x.atlassian.net")
 
 
@@ -38,8 +38,8 @@ def fake_storage(monkeypatch, known):
 def test_unchanged_documents_are_skipped(monkeypatch):
     docs = [make_doc("jira", "DBRE-1", "DBRE-1: a"), make_doc("jira", "DBRE-2", "DBRE-2: b")]
     stored, sources = fake_storage(monkeypatch, {docs[0].doc_id: docs[0].content_hash})
-    report = ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.tickets_table, ChunkConfig())
-    assert (report.fetched, report.ingested, report.skipped, report.chunks) == (2, 1, 1, 1)
+    report = ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert (report.fetched, report.excluded, report.ingested, report.skipped, report.chunks) == (2, 0, 1, 1, 1)
     assert [d.doc_id for d in stored] == [docs[1].doc_id] and [r["doc_id"] for r in sources] == [docs[1].doc_id]
 
 
@@ -54,3 +54,13 @@ def test_confluence_standard_id_comes_from_the_title_or_falls_back_to_the_page_i
     assert ingestion.store_metadata(make_doc("confluence", "2", "RB-MYSQL-01 History list"))["standard_id"] == "RB-MYSQL-01"
     meta = ingestion.store_metadata(make_doc("confluence", "3", "Template - Meeting notes"))
     assert meta["standard_id"] == "3" and meta["confluence_url"] == "https://x.example/3"
+
+
+def test_templates_and_listed_titles_are_not_ingested(monkeypatch):
+    docs = [make_doc("confluence", "1", "STD-PERF-02: Tuning"), make_doc("confluence", "2", "Template - Meeting notes"),
+            make_doc("confluence", "3", "DBRE"), make_doc("jira", "DBRE-1", "DBRE-1: Set up Atlassian site for incident agent"),
+            make_doc("jira", "DBRE-4", "DBRE-4: Aurora MySQL slowdown")]
+    stored, sources = fake_storage(monkeypatch, {})
+    report = ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.documents_table, CFG.ingestion)
+    assert (report.fetched, report.excluded, report.ingested) == (5, 3, 2)
+    assert [d.title for d in stored] == ["STD-PERF-02: Tuning", "DBRE-4: Aurora MySQL slowdown"]

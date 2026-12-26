@@ -3,7 +3,6 @@ import argparse
 
 from dotenv import dotenv_values
 
-from chunking.strategies import ChunkConfig
 from config import load_config
 from ingestion import run_ingestion
 from helper.ingestion_store import reset_source
@@ -37,8 +36,8 @@ def main() -> None:
         reset_source(to_pg_table_name(table, store.schema_name), to_pg_table_name(store.sources_table, store.schema_name),
                      args.source, db_target=store.target)
         print(f"Dropped {store.schema_name}.{table} (with parents and sentences) and the {args.source} rows of {store.sources_table}")
-    report = run_ingestion(connector(*credentials), tenant, store, table, ChunkConfig())
-    print(f"{args.source} -> {table} ({store.target}): fetched {report.fetched}, ingested {report.ingested}, "
+    report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion)
+    print(f"{args.source} -> {table} ({store.target}): fetched {report.fetched}, excluded {report.excluded}, ingested {report.ingested}, "
           f"skipped {report.skipped} unchanged, {report.chunks} chunks embedded")
 
 

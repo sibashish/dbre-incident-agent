@@ -1,7 +1,7 @@
 """Chunking, source-independent: a SourceDocument in, searchable chunks and the sentence index out.
 
-Tickets stay one chunk (split at comment boundaries only when long). Pages become heading-aware leaves inside
-parents, and every sentence keeps (doc_id, index), so sentence window and auto-merge are query-time choices
+Tickets stay one chunk (split at comment boundaries only when long). Pages become heading-aware leaves (a heading starts a new leaf) inside
+parents that may span headings, and every sentence keeps (doc_id, index), so sentence window and auto-merge are query-time choices
 that need no re-ingest. Code blocks and tables are never split.
 """
 import math
@@ -98,26 +98,24 @@ def chunk_page(doc: SourceDocument, cfg: ChunkConfig) -> ChunkedDocument:
             sections.append((section, []))
         sentences.append(Sentence(doc.doc_id, len(sentences), unit, section))
         sections[-1][1].append(len(sentences) - 1)
+    leaves = [(section, leaf) for section, indexes in sections for leaf in pack(indexes, sentences, cfg.chunk_tokens)]
     chunks: list[Chunk] = []
-    leaf_count = parent_count = 0
-    for section, indexes in sections:
-        head = header(doc, section)
-        leaves = pack(indexes, sentences, cfg.chunk_tokens)
-        for group in pack_groups(leaves, sentences, cfg.parent_tokens):
-            parent_id = f"{doc.doc_id}#P{parent_count}"
-            parent_count += 1
-            members = []
-            for leaf in group:
-                leaf_id = f"{doc.doc_id}#L{leaf_count}"
-                leaf_count += 1
-                text = join_sentences(leaf, sentences)
-                members.append(Chunk(leaf_id, doc.doc_id, "leaf", text, f"{head}\n\n{text}", section, parent_id,
-                                     leaf[0], leaf[-1]))
-            span = [i for leaf in group for i in leaf]
-            text = join_sentences(span, sentences)
-            chunks.append(Chunk(parent_id, doc.doc_id, "parent", text, f"{head}\n\n{text}", section, None,
-                                span[0], span[-1]))
-            chunks.extend(members)
+    leaf_count = 0
+    for parent_count, group in enumerate(pack_groups([leaf for _, leaf in leaves], sentences, cfg.parent_tokens)):
+        parent_id = f"{doc.doc_id}#P{parent_count}"
+        members = []
+        for leaf in group:
+            section = leaves[leaf_count][0]
+            text = join_sentences(leaf, sentences)
+            members.append(Chunk(f"{doc.doc_id}#L{leaf_count}", doc.doc_id, "leaf", text,
+                                 f"{header(doc, section)}\n\n{text}", section, parent_id, leaf[0], leaf[-1]))
+            leaf_count += 1
+        span = [i for leaf in group for i in leaf]
+        text = join_sentences(span, sentences)
+        section = members[0].section
+        chunks.append(Chunk(parent_id, doc.doc_id, "parent", text, f"{header(doc, section)}\n\n{text}", section, None,
+                            span[0], span[-1]))
+        chunks.extend(members)
     return ChunkedDocument(doc.doc_id, chunks, sentences)
 
 
@@ -140,7 +138,7 @@ def pack(indexes: list[int], sentences: list[Sentence], limit: int) -> list[list
 
 
 def pack_groups(leaves: list[list[int]], sentences: list[Sentence], limit: int) -> list[list[list[int]]]:
-    """Consecutive leaves of one section into parents of at most `limit` tokens."""
+    """Consecutive leaves of the document (across headings) into parents of at most `limit` tokens."""
     parents: list[list[list[int]]] = []
     used = 0
     for leaf in leaves:

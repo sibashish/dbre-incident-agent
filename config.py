@@ -80,6 +80,14 @@ class ConversationConfig(_Section):
     max_tool_calls: int
 
 
+class IngestionConfig(_Section):
+    chunk_tokens: int
+    parent_tokens: int
+    ticket_tokens: int
+    exclude_title_prefixes: list[str]
+    exclude_titles: list[str]
+
+
 class AppConfig(_Section):
     store: StoreConfig
     llm: LlmConfig
@@ -89,6 +97,7 @@ class AppConfig(_Section):
     web_search: WebSearchConfig
     display: DisplayConfig
     conversation: ConversationConfig
+    ingestion: IngestionConfig
 
 
 # Environment variables that still work (docs, evals and older commands use them) -> the setting they change

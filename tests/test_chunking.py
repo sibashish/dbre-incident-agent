@@ -37,12 +37,14 @@ def test_page_sentences_are_indexed_from_zero_across_sections():
     assert [s.section for s in result.sentences] == ["Diagnose", "Diagnose", "Diagnose › Fix", "Diagnose › Fix"]
 
 
-def test_a_heading_starts_a_new_leaf_and_a_new_parent():
+def test_a_heading_starts_a_new_leaf_but_small_sections_share_a_parent():
     doc = make_doc("# A\n\nOne short sentence.\n\n# B\n\nAnother short sentence.")
     chunks = chunk_document(doc).chunks
     leaves = [c for c in chunks if c.level == "leaf"]
     assert [c.section for c in leaves] == ["A", "B"]
-    assert len({c.parent_id for c in leaves}) == 2
+    assert len({c.parent_id for c in leaves}) == 1                       # both fit in one 512-token parent
+    parent = next(c for c in chunks if c.level == "parent")
+    assert (parent.sentence_start, parent.sentence_end) == (0, 1)
 
 
 def test_leaves_respect_the_token_limit_and_point_at_a_parent_that_covers_them():

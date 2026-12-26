@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 
 from chunking.strategies import ChunkConfig, chunk_document
-from config import StoreConfig
+from config import IngestionConfig, StoreConfig
 from helper.ingestion_store import create_ingestion_tables, stored_hashes, store_document
 from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
 from sources.base import SourceConnector, SourceDocument, Tenant
@@ -18,6 +18,7 @@ STANDARD_ID = re.compile(r"^([A-Z]+(?:-[A-Z0-9]+)+)\b")  # "STD-PERF-02: ..." an
 @dataclass
 class IngestionReport:
     fetched: int
+    excluded: int
     ingested: int
     skipped: int
     chunks: int
@@ -41,15 +42,21 @@ def source_row(doc: SourceDocument) -> dict:
             "updated_at": doc.updated_at.date(), "content_hash": doc.content_hash, "seed_fingerprint": None}
 
 
+def is_excluded(doc: SourceDocument, cfg: IngestionConfig) -> bool:
+    return doc.title in cfg.exclude_titles or doc.title.startswith(tuple(cfg.exclude_title_prefixes))
+
+
 def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str,
-                  chunk_cfg: ChunkConfig, dimensions: int = 768) -> IngestionReport:
+                  cfg: IngestionConfig, dimensions: int = 768) -> IngestionReport:
     pg_table = to_pg_table_name(table, store.schema_name)
     sources_table = to_pg_table_name(store.sources_table, store.schema_name)
 
     create_ingestion_tables(pg_table, dimensions=dimensions, db_target=store.target)
     create_sources_table(sources_table, db_target=store.target)
 
-    docs = connector.seed_full(tenant)
+    fetched = connector.seed_full(tenant)
+    docs = [doc for doc in fetched if not is_excluded(doc, cfg)]
+    chunk_cfg = ChunkConfig(cfg.chunk_tokens, cfg.parent_tokens, cfg.ticket_tokens)
     known = stored_hashes(pg_table, db_target=store.target)
     changed = [doc for doc in docs if known.get(doc.doc_id) != doc.content_hash]
 
@@ -60,5 +67,5 @@ def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig
         chunk_count += store_document(doc, chunked, pg_table, dimensions=dimensions, db_target=store.target)
         store_source_rows([source_row(doc)], sources_table, db_target=store.target)
 
-    return IngestionReport(fetched=len(docs), ingested=len(changed), skipped=len(docs) - len(changed),
+    return IngestionReport(fetched=len(fetched), excluded=len(fetched) - len(docs), ingested=len(changed), skipped=len(docs) - len(changed),
                            chunks=chunk_count)

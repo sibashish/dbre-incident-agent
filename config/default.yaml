@@ -64,3 +64,13 @@ conversation:
   agent_model: anthropic:claude-haiku-5-5   # react mode: LangChain chat model that calls the tools
   max_tool_rounds: 4          # react mode: tool rounds per question; then tool use is switched off to force an answer
   max_tool_calls: 6           # react mode: tool calls per question in all (one round can hold several parallel calls); extra calls are dropped
+
+ingestion:                    # [storage] changing any of these needs `python -m tools.ingest --source <s> --reset`
+  chunk_tokens: 128           # page leaf size: the searched unit of a Confluence page
+  parent_tokens: 512          # auto-merge parent size
+  ticket_tokens: 1000         # a ticket longer than this is split at comment boundaries
+  exclude_title_prefixes:     # documents whose title starts with one of these are not ingested
+    - "Template - "
+  exclude_titles:             # exact titles that are not ingested (site setup task, space home page)
+    - "DBRE"
+    - "DBRE-1: Set up Atlassian site for incident agent"
