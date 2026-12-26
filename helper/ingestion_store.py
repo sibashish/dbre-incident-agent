@@ -4,6 +4,7 @@ Each searchable table (kb_tickets, kb_documents) keeps the v1 columns, so the ex
 typed columns for tenant, document, chunk, level and lifecycle. What the query-time strategies need sits beside it:
 `<table>_parents` (auto-merge) and `<table>_sentences` (sentence window). Only tickets and leaves are embedded.
 """
+import hashlib
 import logging
 from collections import Counter
 from datetime import datetime
@@ -139,6 +140,18 @@ def reset_source(table_name: str, sources_table: str, source_system: str, db_tar
             if cur.fetchone()[0] is not None:
                 cur.execute(f"DELETE FROM {sources_table} WHERE source_system = %s;", (source_system,))
         conn.commit()
+
+
+def ingest_fingerprint(sources_table: str, db_target: DbTarget | None = None) -> tuple[str, int]:
+    """(short hash over every ingested document's id and content hash, document count) from kb_sources."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s);", (sources_table,))
+            if cur.fetchone()[0] is None:
+                return "", 0
+            cur.execute(f"SELECT doc_id, content_hash FROM {sources_table} ORDER BY doc_id;")
+            rows = cur.fetchall()
+    return hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:12], len(rows)
 
 
 def stored_hashes(table_name: str, db_target: DbTarget | None = None) -> dict[str, str]:

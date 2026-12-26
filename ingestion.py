@@ -29,6 +29,10 @@ def store_metadata(doc: SourceDocument) -> dict:
     metadata = {**doc.metadata, "last_updated": doc.updated_at.date().isoformat()}
     if doc.source == "jira":
         metadata |= {"jira_ref": doc.doc_id.rsplit(":", 1)[1], "jira_url": doc.url}
+        engine = " ".join(label.removeprefix("engine-").replace("-", " ") for label in doc.metadata.get("labels", [])
+                          if label.startswith("engine-"))
+        if engine:  # "engine-aurora-mysql-8-0" -> "aurora mysql 8 0", which the engine filter's patterns read
+            metadata["engine"] = engine
     else:
         match = STANDARD_ID.match(doc.title)
         metadata |= {"standard_id": match.group(1) if match else doc.doc_id.rsplit(":", 1)[1],

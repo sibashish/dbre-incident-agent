@@ -64,3 +64,17 @@ def test_templates_and_listed_titles_are_not_ingested(monkeypatch):
     report = ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.documents_table, CFG.ingestion)
     assert (report.fetched, report.excluded, report.ingested) == (5, 3, 2)
     assert [d.title for d in stored] == ["STD-PERF-02: Tuning", "DBRE-4: Aurora MySQL slowdown"]
+
+
+def test_engine_comes_from_the_engine_label_so_the_engine_filter_can_read_it():
+    from vectordb_rag_troubleshooting import detect_ticket_engines
+    doc = make_doc("jira", "DBRE-27", "DBRE-27: Lock wait")
+    doc.metadata = {"labels": ["aurora-mysql", "engine-aurora-mysql-8-0", "seed-DBRE-104"]}
+    assert ingestion.store_metadata(doc)["engine"] == "aurora mysql 8 0"
+    assert detect_ticket_engines(ingestion.store_metadata(doc)["engine"]) == {"mysql"}
+    doc.metadata = {"labels": ["engine-aurora-postgresql-mysql"]}
+    assert detect_ticket_engines(ingestion.store_metadata(doc)["engine"]) == {"postgres", "mysql"}
+    doc.metadata = {"labels": ["engine-multi-engine"]}
+    assert detect_ticket_engines(ingestion.store_metadata(doc)["engine"]) == set()   # no family: kept for any query
+    doc.metadata = {"labels": ["purge-lag"]}
+    assert "engine" not in ingestion.store_metadata(doc)

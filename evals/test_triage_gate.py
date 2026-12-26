@@ -21,10 +21,9 @@ import pytest
 from evals.compare_baseline import print_comparison
 from config import load_config
 from helper.reranker_helper import is_reranker_enabled, to_reranker_label
-from seed import seed_status
-from seed_data import SEED_FINGERPRINT
+from helper.ingestion_store import ingest_fingerprint
 from incident_agent_langgraph import build_incident_graph
-from vectordb_rag_troubleshooting import run_retrieval_and_gate
+from vectordb_rag_troubleshooting import run_retrieval_and_gate, to_pg_table_name
 
 EVAL_DIR = Path(__file__).parent
 GOLDEN_FILE = EVAL_DIR / "triage_golden.json"
@@ -118,6 +117,12 @@ def compute_metrics(rows: list[dict]) -> dict:
     return metrics
 
 
+def seed_keys(hits: list[dict]) -> dict[str, str]:
+    """Jira key -> the key in the golden set: Jira assigned its own keys, the seed key survives as label seed-<KEY>."""
+    return {h["metadata"]["jira_ref"]: next((label[5:] for label in h["metadata"].get("labels", [])
+                                             if label.startswith("seed-")), h["metadata"]["jira_ref"]) for h in hits}
+
+
 def run_graph_retrieval_and_gate(graph, query: str):
     """Runs the graph built without the guidance LLM call: the eval scores retrieval and the gate only."""
     state = graph.invoke({"symptom": query})
@@ -126,10 +131,10 @@ def run_graph_retrieval_and_gate(graph, query: str):
 
 @pytest.fixture(scope="module")
 def eval_run() -> dict:
-    # Scores only mean something against the current seed data, so refuse to run on an empty or older store
-    status = seed_status(CFG.store)
-    if set(status.values()) != {"current"}:
-        pytest.fail(f"Stores not seeded with the current seed data ({status}). Run: python seed.py --db-target {DB_TARGET} --reset")
+    # Scores only mean something against ingested data, so refuse to run on an empty store
+    fingerprint, documents = ingest_fingerprint(to_pg_table_name(CFG.store.sources_table, CFG.store.schema_name), DB_TARGET)
+    if documents == 0:
+        pytest.fail(f"Nothing ingested. Run: python -m tools.ingest --source jira|confluence --db-target {DB_TARGET}")
     cases = json.loads(GOLDEN_FILE.read_text())
     rows = []
     graph = build_incident_graph(CFG, with_guidance=False) if RUNNER == "graph" else None
@@ -138,9 +143,10 @@ def eval_run() -> dict:
             runbook_hits, standard_hits, gate = run_graph_retrieval_and_gate(graph, case["query"])
         else:
             runbook_hits, standard_hits, gate = run_retrieval_and_gate(case["query"], cfg=CFG)
-        retrieved = [h["metadata"].get("jira_ref") for h in runbook_hits]
+        to_golden = seed_keys(runbook_hits)
+        retrieved = [to_golden[h["metadata"]["jira_ref"]] for h in runbook_hits]
         # Mirror run_query: only gate-approved IDs that were actually retrieved are shown.
-        shown = [j for j in gate.relevant_jira_ids if j in retrieved]
+        shown = [to_golden[j] for j in gate.relevant_jira_ids if j in to_golden]
         retrieved_standards = [h["metadata"].get("standard_id") for h in standard_hits]
         # Mirror run_query: only a gate-picked standard that was actually retrieved is attached.
         attached_standard = gate.relevant_standard_id if gate.relevant_standard_id in retrieved_standards else None
@@ -179,7 +185,8 @@ def eval_run() -> dict:
         "runner": RUNNER,
         "reranker": RERANKER,
         "engine_filter": "on" if CFG.retrieval.engine_filter.enabled else "off",
-        "seed_fingerprint": SEED_FINGERPRINT,
+        "seed_fingerprint": fingerprint,   # hash of the ingested documents (the key name predates ingestion)
+        "context": CFG.retrieval.context.model_dump(),
         "cases": len(rows),
         "metrics": metrics,
         "holdout_cases": len(holdout_rows),
