@@ -1,0 +1,162 @@
+"""Storage for ingested documents (Postgres: docker and aurora).
+
+Each searchable table (kb_tickets, kb_documents) keeps the v1 columns, so the existing search still works, plus
+typed columns for tenant, document, chunk, level and lifecycle. What the query-time strategies need sits beside it:
+`<table>_parents` (auto-merge) and `<table>_sentences` (sentence window). Only tickets and leaves are embedded.
+"""
+import logging
+from datetime import datetime
+
+from psycopg.types.json import Jsonb
+
+from chunking.strategies import ChunkedDocument
+from helper.gemini_helper import embed_text
+from helper.vector_database_helper_gemini import DbTarget, build_pg_connection, create_vector_table
+from sources.base import SourceDocument
+
+logger = logging.getLogger("ingestion_store")
+
+CHUNK_COLUMNS = {
+    "tenant_id": "TEXT", "doc_id": "TEXT", "chunk_id": "TEXT", "source_system": "TEXT", "content_type": "TEXT",
+    "level": "TEXT", "section": "TEXT", "parent_id": "TEXT", "sentence_start": "INT", "sentence_end": "INT",
+    "lifecycle": "TEXT NOT NULL DEFAULT 'active'", "updated_at": "TIMESTAMPTZ", "content_hash": "TEXT",
+}
+
+
+def parents_table(table_name: str) -> str:
+    return f"{table_name}_parents"
+
+
+def sentences_table(table_name: str) -> str:
+    return f"{table_name}_sentences"
+
+
+def create_ingestion_tables(table_name: str, dimensions: int = 768, db_target: DbTarget | None = None) -> None:
+    """Creates (or upgrades, keeping existing rows) the searchable table and its parents and sentences tables."""
+    create_vector_table(table_name=table_name, dimensions=dimensions, db_target=db_target)
+    bare_name = table_name.rpartition(".")[2]
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            for column, definition in CHUNK_COLUMNS.items():
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column} {definition};")
+            cur.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{bare_name}_chunk_id ON {table_name} (chunk_id);")
+            cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{bare_name}_doc_id ON {table_name} (doc_id);")
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {parents_table(table_name)} (
+                    chunk_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    section TEXT,
+                    sentence_start INT NOT NULL,
+                    sentence_end INT NOT NULL,
+                    content TEXT NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {sentences_table(table_name)} (
+                    doc_id TEXT NOT NULL,
+                    sentence_index INT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    section TEXT,
+                    content TEXT NOT NULL,
+                    PRIMARY KEY (doc_id, sentence_index)
+                );
+                """
+            )
+        conn.commit()
+
+
+def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: str, dimensions: int = 768,
+                   db_target: DbTarget | None = None) -> int:
+    """Replaces every stored row of the document with its new chunks; returns how many chunks were embedded."""
+    searchable = [chunk for chunk in chunked.chunks if chunk.level != "parent"]
+    parents = [chunk for chunk in chunked.chunks if chunk.level == "parent"]
+    vectors = [embed_text(chunk.embed_text, dimensions=dimensions) for chunk in searchable]  # before the transaction
+    metadata = {**doc.metadata, "doc_id": doc.doc_id, "url": doc.url, "source_system": doc.source}
+    with build_pg_connection(db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            for table in (table_name, parents_table(table_name), sentences_table(table_name)):
+                cur.execute(f"DELETE FROM {table} WHERE doc_id = %s;", (doc.doc_id,))
+            for chunk, vector in zip(searchable, vectors):
+                cur.execute(
+                    f"""
+                    INSERT INTO {table_name} (title, category, content, metadata, embedding, tenant_id, doc_id,
+                        chunk_id, source_system, content_type, level, section, parent_id, sentence_start,
+                        sentence_end, lifecycle, updated_at, content_hash)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (doc.title, doc.category, chunk.text, Jsonb(metadata), vector, doc.tenant_id, doc.doc_id,
+                     chunk.chunk_id, doc.source, doc.content_type, chunk.level, chunk.section, chunk.parent_id,
+                     chunk.sentence_start, chunk.sentence_end, doc.lifecycle, doc.updated_at, doc.content_hash),
+                )
+            for parent in parents:
+                cur.execute(
+                    f"INSERT INTO {parents_table(table_name)} (chunk_id, tenant_id, doc_id, section, sentence_start, "
+                    f"sentence_end, content) VALUES (%s, %s, %s, %s, %s, %s, %s);",
+                    (parent.chunk_id, doc.tenant_id, doc.doc_id, parent.section, parent.sentence_start,
+                     parent.sentence_end, parent.text),
+                )
+            for sentence in chunked.sentences:
+                cur.execute(
+                    f"INSERT INTO {sentences_table(table_name)} (doc_id, sentence_index, tenant_id, section, content) "
+                    f"VALUES (%s, %s, %s, %s, %s);",
+                    (doc.doc_id, sentence.index, doc.tenant_id, sentence.section, sentence.text),
+                )
+        conn.commit()
+    logger.info(f"Stored {doc.doc_id}: {len(searchable)} chunks, {len(parents)} parents, "
+                f"{len(chunked.sentences)} sentences in '{table_name}'.")
+    return len(searchable)
+
+
+def delete_document(doc_id: str, table_name: str, db_target: DbTarget | None = None) -> None:
+    """Removes every row of one document (tombstone: deleted at the source)."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            for table in (table_name, parents_table(table_name), sentences_table(table_name)):
+                cur.execute(f"DELETE FROM {table} WHERE doc_id = %s;", (doc_id,))
+        conn.commit()
+
+
+def reset_source(table_name: str, sources_table: str, source_system: str, db_target: DbTarget | None = None) -> None:
+    """Drops the table with its parents and sentences, and removes that source's rows from kb_sources."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            for table in (table_name, parents_table(table_name), sentences_table(table_name)):
+                cur.execute(f"DROP TABLE IF EXISTS {table};")
+            cur.execute("SELECT to_regclass(%s);", (sources_table,))
+            if cur.fetchone()[0] is not None:
+                cur.execute(f"DELETE FROM {sources_table} WHERE source_system = %s;", (source_system,))
+        conn.commit()
+
+
+def stored_hashes(table_name: str, db_target: DbTarget | None = None) -> dict[str, str]:
+    """doc_id -> content_hash of every ingested document in the table; v1 seed rows (no doc_id) are left out."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT DISTINCT doc_id, content_hash FROM {table_name} WHERE doc_id IS NOT NULL;")
+            return {doc_id: content_hash for doc_id, content_hash in cur.fetchall()}
+
+
+def fetch_sentences(doc_id: str, first: int, last: int, table_name: str,
+                    db_target: DbTarget | None = None) -> list[str]:
+    """Sentences first..last (inclusive) of one document, in order: the sentence window."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT content FROM {sentences_table(table_name)} "
+                f"WHERE doc_id = %s AND sentence_index BETWEEN %s AND %s ORDER BY sentence_index;",
+                (doc_id, first, last),
+            )
+            return [row[0] for row in cur.fetchall()]
+
+
+def fetch_parent(parent_id: str, table_name: str, db_target: DbTarget | None = None) -> str | None:
+    """Text of one parent chunk: the auto-merge replacement for its matched leaves."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT content FROM {parents_table(table_name)} WHERE chunk_id = %s;", (parent_id,))
+            row = cur.fetchone()
+            return row[0] if row else None

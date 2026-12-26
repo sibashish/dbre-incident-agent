@@ -1,0 +1,64 @@
+"""run_ingestion(): connector -> chunk -> embed -> store, one visible step after another.
+
+Postgres targets only (docker, aurora); Pinecone ingestion is not built yet.
+"""
+import re
+from dataclasses import dataclass
+
+from chunking.strategies import ChunkConfig, chunk_document
+from config import StoreConfig
+from helper.ingestion_store import create_ingestion_tables, stored_hashes, store_document
+from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
+from sources.base import SourceConnector, SourceDocument, Tenant
+from vectordb_rag_troubleshooting import to_pg_table_name
+
+STANDARD_ID = re.compile(r"^([A-Z]+(?:-[A-Z0-9]+)+)\b")  # "STD-PERF-02: ..." and "RB-MYSQL-01 ..."
+
+
+@dataclass
+class IngestionReport:
+    fetched: int
+    ingested: int
+    skipped: int
+    chunks: int
+
+
+def store_metadata(doc: SourceDocument) -> dict:
+    """Search-hit metadata: what the source gave, plus the keys the gate and Section 1 read (jira_ref, standard_id)."""
+    metadata = {**doc.metadata, "last_updated": doc.updated_at.date().isoformat()}
+    if doc.source == "jira":
+        metadata |= {"jira_ref": doc.doc_id.rsplit(":", 1)[1], "jira_url": doc.url}
+    else:
+        match = STANDARD_ID.match(doc.title)
+        metadata |= {"standard_id": match.group(1) if match else doc.doc_id.rsplit(":", 1)[1],
+                     "confluence_url": doc.url}
+    return metadata
+
+
+def source_row(doc: SourceDocument) -> dict:
+    return {"doc_id": doc.doc_id, "source_system": doc.source, "content_type": doc.content_type, "title": doc.title,
+            "url": doc.url, "category": doc.category, "lifecycle": doc.lifecycle, "owner": doc.metadata.get("owner"),
+            "updated_at": doc.updated_at.date(), "content_hash": doc.content_hash, "seed_fingerprint": None}
+
+
+def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str,
+                  chunk_cfg: ChunkConfig, dimensions: int = 768) -> IngestionReport:
+    pg_table = to_pg_table_name(table, store.schema_name)
+    sources_table = to_pg_table_name(store.sources_table, store.schema_name)
+
+    create_ingestion_tables(pg_table, dimensions=dimensions, db_target=store.target)
+    create_sources_table(sources_table, db_target=store.target)
+
+    docs = connector.seed_full(tenant)
+    known = stored_hashes(pg_table, db_target=store.target)
+    changed = [doc for doc in docs if known.get(doc.doc_id) != doc.content_hash]
+
+    chunk_count = 0
+    for doc in changed:
+        chunked = chunk_document(doc, chunk_cfg)
+        doc.metadata = store_metadata(doc)  # after chunking: the hash was computed from the source's own metadata
+        chunk_count += store_document(doc, chunked, pg_table, dimensions=dimensions, db_target=store.target)
+        store_source_rows([source_row(doc)], sources_table, db_target=store.target)
+
+    return IngestionReport(fetched=len(docs), ingested=len(changed), skipped=len(docs) - len(changed),
+                           chunks=chunk_count)
