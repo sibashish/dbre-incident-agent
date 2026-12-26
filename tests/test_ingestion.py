@@ -78,3 +78,32 @@ def test_engine_comes_from_the_engine_label_so_the_engine_filter_can_read_it():
     assert detect_ticket_engines(ingestion.store_metadata(doc)["engine"]) == set()   # no family: kept for any query
     doc.metadata = {"labels": ["purge-lag"]}
     assert "engine" not in ingestion.store_metadata(doc)
+
+
+def page(title, labels=()):
+    doc = make_doc("confluence", "9", title)
+    doc.category, doc.metadata = "supporting", {"labels": list(labels)}
+    return doc
+
+
+def test_a_label_set_by_a_person_wins_over_rules_and_the_llm():
+    doc = page("STD-PERF-02: Tuning", labels=["how_to"])
+    doc.category = "how_to"
+    assert ingestion.categorize(doc, CFG.ingestion, classify=lambda d: "supporting") == "how_to"
+
+
+def test_title_prefix_rules_categorize_unlabelled_pages():
+    assert ingestion.categorize(page("STD-PERF-02: Tuning"), CFG.ingestion, classify=lambda d: "x") == "standard"
+    assert ingestion.categorize(page("RB-MYSQL-01 History list"), CFG.ingestion, classify=lambda d: "x") == "how_to"
+
+
+def test_the_llm_decides_when_there_is_no_label_and_no_rule_and_it_can_be_switched_off():
+    doc = page("Failover checklist")
+    assert ingestion.categorize(doc, CFG.ingestion, classify=lambda d: "how_to") == "how_to"
+    off = CFG.ingestion.model_copy(update={"category_llm": False})
+    assert ingestion.categorize(doc, off, classify=lambda d: "how_to") == "supporting"
+
+
+def test_tickets_keep_their_issue_type():
+    ticket = make_doc("jira", "DBRE-1", "DBRE-1: x")
+    assert ingestion.categorize(ticket, CFG.ingestion, classify=lambda d: "standard") == "x"

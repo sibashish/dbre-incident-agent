@@ -110,6 +110,7 @@ class SearchSource:
     search_mode: str
     top_k: int
     rerank: bool = False     # cross-encoder over an over-fetched candidate list (needs reranker.fetch_k >= top_k)
+    category: str | None = None   # search only records of this category (Postgres only)
     chunked: bool = False    # the table holds leaves: fetch retrieval.context.fetch_k, widen, group into top_k documents
     id_key: str = "record_id"
     heading: str = ""        # gate prompt heading; empty: the name
@@ -128,7 +129,7 @@ def search_sources(cfg: AppConfig) -> list[SearchSource]:
         ),
         SearchSource(
             "documents", cfg.store.documents_table, cfg.retrieval.documents.search_mode, cfg.retrieval.documents.top_k,
-            chunked=True,
+            chunked=True, category=cfg.retrieval.documents.category,
             id_key="standard_id", heading="Domain Standards", id_label="standard_id", max_approved=1,
             rule=(
                 "Return the standard_id of the ONE candidate standard whose own text explicitly lists the symptom's category "
@@ -203,13 +204,14 @@ def query_vector_db(
     top_k: int,
     table_name: str,
     store: StoreConfig,
+    category: str | None = None,
 ) -> list[dict]:
     if store.target == "pinecone":
         effective_mode = "dense" if search_type in ("dense", "sparse", "hybrid") else search_type
         return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
     return query_pg_vectors(
         query_text, search_type=search_type, top_k=top_k,
-        table_name=to_pg_table_name(table_name, store.schema_name), db_target=store.target,
+        table_name=to_pg_table_name(table_name, store.schema_name), db_target=store.target, category_filter=category,
     )
 
 
@@ -312,6 +314,7 @@ def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine
         engine=engine,
         overfetch_factor=cfg.retrieval.engine_filter.overfetch_factor,
         store=cfg.store,
+        category=source.category,
     )
     if rerank_on:
         hits = rerank_with_cross_encoder(
@@ -337,7 +340,7 @@ def select_approved(decision: RelevanceCheck, sources: list[SearchSource], hits:
 
 @traceable(run_type="retriever")
 def query_candidates(symptom: str, table_name: str, search_mode: str, top_k: int, engine: str | None,
-                     overfetch_factor: int, store: StoreConfig) -> list[dict]:
+                     overfetch_factor: int, store: StoreConfig, category: str | None = None) -> list[dict]:
     """Vector search, then the engine filter: with an engine, fetch overfetch_factor x more so that
     dropping other engines' records still leaves top_k candidates."""
     hits = query_vector_db(
@@ -346,6 +349,7 @@ def query_candidates(symptom: str, table_name: str, search_mode: str, top_k: int
         top_k=top_k * overfetch_factor if engine else top_k,
         table_name=table_name,
         store=store,
+        category=category,
     )
     return filter_by_engine(hits, engine)[:top_k] if engine else hits
 

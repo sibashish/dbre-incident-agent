@@ -401,3 +401,12 @@ def test_resume_of_an_unknown_thread_says_so(monkeypatch, capsys):
 def agent_memory():
     from langgraph.checkpoint.memory import MemorySaver
     return MemorySaver()
+
+
+def test_the_documents_search_is_limited_to_the_configured_category(monkeypatch):
+    import vectordb_rag_troubleshooting as rag
+    seen = {}
+    monkeypatch.setattr(rag, "query_candidates", lambda symptom, table_name, **kw: seen.update({table_name: kw["category"]}) or [])
+    for source in rag.search_sources(CFG):
+        rag.search_one_source(CFG, source, "lock waits", None)
+    assert seen == {CFG.store.tickets_table: None, CFG.store.documents_table: "standard"}

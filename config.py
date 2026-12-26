@@ -34,6 +34,7 @@ class LlmConfig(_Section):
 class SearchConfig(_Section):
     search_mode: Literal["dense", "sparse", "hybrid", "hybrid_rerank"]
     top_k: int
+    category: str | None = None    # search only records of this category (Postgres only); None: all
 
 
 class EngineFilterConfig(_Section):
@@ -94,6 +95,8 @@ class IngestionConfig(_Section):
     ticket_tokens: int
     exclude_title_prefixes: list[str]
     exclude_titles: list[str]
+    category_rules: dict[str, str]      # page title prefix -> how_to | standard | supporting
+    category_llm: bool                  # last resort for pages with no label and no matching rule
 
 
 class AppConfig(_Section):

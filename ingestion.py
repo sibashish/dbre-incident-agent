@@ -4,12 +4,17 @@ Postgres targets only (docker, aurora); Pinecone ingestion is not built yet.
 """
 import re
 from dataclasses import dataclass
+from typing import Callable, Literal
+
+from pydantic import BaseModel
 
 from chunking.strategies import ChunkConfig, chunk_document
 from config import IngestionConfig, StoreConfig
 from helper.ingestion_store import create_ingestion_tables, stored_hashes, store_document
 from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
+from helper.llm import call_llm
 from sources.base import SourceConnector, SourceDocument, Tenant
+from sources.confluence import KINDS
 from vectordb_rag_troubleshooting import to_pg_table_name
 
 STANDARD_ID = re.compile(r"^([A-Z]+(?:-[A-Z0-9]+)+)\b")  # "STD-PERF-02: ..." and "RB-MYSQL-01 ..."
@@ -46,6 +51,32 @@ def source_row(doc: SourceDocument) -> dict:
             "updated_at": doc.updated_at.date(), "content_hash": doc.content_hash, "seed_fingerprint": None}
 
 
+class DocumentKind(BaseModel):
+    kind: Literal["how_to", "standard", "supporting"]
+
+
+def classify_with_llm(doc: SourceDocument) -> str:
+    prompt = (
+        "Classify this wiki page for a database operations knowledge base.\n"
+        "standard: a rule or policy that applies broadly (what must be true, who approves, limits and checks).\n"
+        "how_to: step-by-step instructions for one task or incident (diagnose, fix, verify).\n"
+        "supporting: anything else (plans, meeting notes, background, decisions).\n\n"
+        f"Title: {doc.title}\n\n{doc.body_text[:1500]}"
+    )
+    return call_llm(prompt, temperature=0.0, response_schema=DocumentKind).kind
+
+
+def categorize(doc: SourceDocument, cfg: IngestionConfig, classify: Callable[[SourceDocument], str] = classify_with_llm) -> str:
+    """Pages: the Confluence label if a person set one, else the title-prefix rules, else the LLM, else the connector's
+    default. Tickets keep their issue type."""
+    if doc.source == "jira" or any(label in KINDS for label in doc.metadata.get("labels", [])):
+        return doc.category
+    for prefix, kind in cfg.category_rules.items():
+        if doc.title.startswith(prefix):
+            return kind
+    return classify(doc) if cfg.category_llm else doc.category
+
+
 def is_excluded(doc: SourceDocument, cfg: IngestionConfig) -> bool:
     return doc.title in cfg.exclude_titles or doc.title.startswith(tuple(cfg.exclude_title_prefixes))
 
@@ -66,6 +97,7 @@ def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig
 
     chunk_count = 0
     for doc in changed:
+        doc.category = categorize(doc, cfg)
         chunked = chunk_document(doc, chunk_cfg)
         doc.metadata = store_metadata(doc)  # after chunking: the hash was computed from the source's own metadata
         chunk_count += store_document(doc, chunked, pg_table, dimensions=dimensions, db_target=store.target)

@@ -25,6 +25,7 @@ retrieval:
   documents:
     search_mode: dense
     top_k: 3                  # playbooks the gate sees (it picks at most one)
+    category: standard        # only pages of this category (the runbook-style how_to pages would outrank the standards); null: all. Postgres only
   engine_filter:
     enabled: true             # drop tickets and playbooks for another engine when the symptom names exactly one
     overfetch_factor: 3       # fetch this many times more before filtering, so enough candidates remain
@@ -79,3 +80,7 @@ ingestion:                    # [storage] changing any of these needs `python -m
   exclude_titles:             # exact titles that are not ingested (site setup task, space home page)
     - "DBRE"
     - "DBRE-1: Set up Atlassian site for incident agent"
+  category_rules:             # a page's category is its Confluence label (how_to | standard | supporting); without one, these title prefixes decide
+    "STD-": standard
+    "RB-": how_to
+  category_llm: true          # a page with no label and no matching rule is classified by the LLM (title and opening text); false: "supporting"
