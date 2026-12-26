@@ -9,6 +9,8 @@ from langchain.chat_models import init_chat_model
 from langsmith import traceable
 from helper.claude_helper import call_claude_web_search
 from config import AppConfig, StoreConfig, load_config
+from context import build_context
+from helper.ingestion_store import fetch_sentences
 from helper.llm import call_llm
 from helper.reranker_helper import is_reranker_enabled, is_reranker_installed, rerank_with_cross_encoder
 from helper.pinecone_vectordb_helper import (
@@ -108,6 +110,7 @@ class SearchSource:
     search_mode: str
     top_k: int
     rerank: bool = False     # cross-encoder over an over-fetched candidate list (needs reranker.fetch_k >= top_k)
+    chunked: bool = False    # the table holds leaves: fetch retrieval.context.fetch_k, widen, group into top_k documents
     id_key: str = "record_id"
     heading: str = ""        # gate prompt heading; empty: the name
     id_label: str = "ID"
@@ -125,6 +128,7 @@ def search_sources(cfg: AppConfig) -> list[SearchSource]:
         ),
         SearchSource(
             "documents", cfg.store.documents_table, cfg.retrieval.documents.search_mode, cfg.retrieval.documents.top_k,
+            chunked=True,
             id_key="standard_id", heading="Domain Standards", id_label="standard_id", max_approved=1,
             rule=(
                 "Return the standard_id of the ONE candidate standard whose own text explicitly lists the symptom's category "
@@ -304,7 +308,7 @@ def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine
         symptom,
         table_name=source.table,
         search_mode=source.search_mode,
-        top_k=cfg.reranker.fetch_k if rerank_on else source.top_k,
+        top_k=cfg.reranker.fetch_k if rerank_on else cfg.retrieval.context.fetch_k if source.chunked else source.top_k,
         engine=engine,
         overfetch_factor=cfg.retrieval.engine_filter.overfetch_factor,
         store=cfg.store,
@@ -313,7 +317,12 @@ def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine
         hits = rerank_with_cross_encoder(
             symptom, hits, top_k=source.top_k, model_name=cfg.reranker.model, revision=cfg.reranker.revision,
         )
-    return hits
+    if source.chunked and cfg.store.target != "pinecone":
+        pg_table = to_pg_table_name(source.table, cfg.store.schema_name)
+        hits = build_context(hits, cfg.retrieval.context,
+                             lambda doc_id, first, last: fetch_sentences(doc_id, first, last, pg_table, cfg.store.target),
+                             top_k=source.top_k)
+    return hits[:source.top_k]
 
 
 def select_approved(decision: RelevanceCheck, sources: list[SearchSource], hits: dict[str, list[dict]]) -> dict[str, list[dict]]:

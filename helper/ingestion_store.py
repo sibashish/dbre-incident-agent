@@ -5,6 +5,7 @@ typed columns for tenant, document, chunk, level and lifecycle. What the query-t
 `<table>_parents` (auto-merge) and `<table>_sentences` (sentence window). Only tickets and leaves are embedded.
 """
 import logging
+from collections import Counter
 from datetime import datetime
 
 from psycopg.types.json import Jsonb
@@ -76,11 +77,19 @@ def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: st
     parents = [chunk for chunk in chunked.chunks if chunk.level == "parent"]
     vectors = [embed_text(chunk.embed_text, dimensions=dimensions) for chunk in searchable]  # before the transaction
     metadata = {**doc.metadata, "doc_id": doc.doc_id, "url": doc.url, "source_system": doc.source}
+    parent_spans = {p.chunk_id: p for p in parents}
+    leaf_counts = Counter(chunk.parent_id for chunk in searchable if chunk.parent_id)
     with build_pg_connection(db_target=db_target) as conn:
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
                 cur.execute(f"DELETE FROM {table} WHERE doc_id = %s;", (doc.doc_id,))
             for chunk, vector in zip(searchable, vectors):
+                parent = parent_spans.get(chunk.parent_id)
+                chunk_metadata = {**metadata, "chunk_id": chunk.chunk_id, "level": chunk.level, "section": chunk.section}
+                if parent:  # what the query-time strategies need, so a hit alone is enough to widen it
+                    chunk_metadata |= {"parent_id": parent.chunk_id, "parent_leaf_count": leaf_counts[parent.chunk_id],
+                                       "parent_start": parent.sentence_start, "parent_end": parent.sentence_end,
+                                       "sentence_start": chunk.sentence_start, "sentence_end": chunk.sentence_end}
                 cur.execute(
                     f"""
                     INSERT INTO {table_name} (title, category, content, metadata, embedding, tenant_id, doc_id,
@@ -88,7 +97,7 @@ def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: st
                         sentence_end, lifecycle, updated_at, content_hash)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
                     """,
-                    (doc.title, doc.category, chunk.text, Jsonb(metadata), vector, doc.tenant_id, doc.doc_id,
+                    (doc.title, doc.category, chunk.text, Jsonb(chunk_metadata), vector, doc.tenant_id, doc.doc_id,
                      chunk.chunk_id, doc.source, doc.content_type, chunk.level, chunk.section, chunk.parent_id,
                      chunk.sentence_start, chunk.sentence_end, doc.lifecycle, doc.updated_at, doc.content_hash),
                 )

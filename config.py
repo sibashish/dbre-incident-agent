@@ -41,10 +41,18 @@ class EngineFilterConfig(_Section):
     overfetch_factor: int
 
 
+class ContextConfig(_Section):
+    strategies: list[Literal["sentence_window", "auto_merge"]]   # applied together; an empty list sends the matched leaf only
+    window: int              # sentence_window: sentences added on each side of the matched leaf
+    merge_ratio: float       # auto_merge: replace the matched leaves by their parent when more than this share matched
+    fetch_k: int             # leaves fetched before they are grouped into documents
+
+
 class RetrievalConfig(_Section):
     tickets: SearchConfig
     documents: SearchConfig
     engine_filter: EngineFilterConfig
+    context: ContextConfig
 
 
 class RerankerConfig(_Section):
