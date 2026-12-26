@@ -5,7 +5,7 @@ services:
     env_file:
       - .env
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"   # set POSTGRES_HOST_PORT if 5432 is taken on the host
     volumes:
       - pgvector_data:/var/lib/postgresql/data
     networks:
@@ -15,6 +15,29 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # The incident agent itself. Interactive, so run it with `docker compose run --rm incident-agent "<symptom>"`
+  # (not `up`); `--entrypoint python incident-agent seed.py --db-target docker` seeds the store first.
+  incident-agent:
+    build: .
+    image: sibashish/dbre-incident-agent:dev
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres-pgvector
+      DB_PORT: "5432"
+      EMBEDDING_CACHE: /app/.cache/embeddings.sqlite3
+    stdin_open: true
+    tty: true
+    volumes:
+      - agent_cache:/app/.cache
+      - ~/.aws:/root/.aws:ro   # only the aurora target needs it (password from Secrets Manager)
+    networks:
+      - dbre_net
+    depends_on:
+      postgres-pgvector:
+        condition: service_healthy
 
   dbre-toolbox:
     build:
@@ -41,3 +64,4 @@ networks:
 
 volumes:
   pgvector_data:
+  agent_cache:   # embedding cache and the reranker weights

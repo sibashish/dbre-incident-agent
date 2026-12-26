@@ -1,5 +1,7 @@
 .git
 .venv
+.cache
+.pytest_cache
 .env
 .env.*
 !.env.example

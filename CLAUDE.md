@@ -35,6 +35,9 @@ cp .env.example .env                                           # GEMINI_API_KEY,
 
 docker compose up -d postgres-pgvector        # local pgvector (container: consensus_pgvector)
 docker compose --profile tools run --rm dbre-toolbox   # optional DBRE toolbox container
+docker compose --profile app build incident-agent      # the app image (Dockerfile: CPU-only torch + reranker libs; weights download on first use into the agent_cache volume)
+docker compose --profile app run --rm --entrypoint python incident-agent seed.py --db-target docker   # seed from the container
+docker compose --profile app run --rm incident-agent "MySQL replica lag keeps growing"                  # ask a question (interactive; entrypoint is incident_agent_langgraph.py; set POSTGRES_HOST_PORT if 5432 is taken)
 
 python vectordb_rag_troubleshooting.py --db-target docker|aurora|pinecone   # default: store.target in config/default.yaml
 python vectordb_rag_troubleshooting.py --reranker off   # skip the cross-encoder (on by default)

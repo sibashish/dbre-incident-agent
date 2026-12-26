@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-19T05:35:55+00:00",
+  "timestamp": "2026-12-20T01:15:49+00:00",
   "db_target": "docker",
   "llm_provider": "gemini",
   "llm_model": "gemini-3.5-flash-lite",
@@ -15,9 +15,9 @@
     "jira_recall": 1.0,
     "forbidden_jira_rate": 0.0,
     "no_runbook_clean_rate": 1.0,
-    "standard_precision": 0.8958,
+    "standard_precision": 0.9149,
     "standard_recall": 1.0,
-    "standard_attach_rate": 0.9057,
+    "standard_attach_rate": 0.8868,
     "jira_top1_rate": 1.0,
     "forbidden_top1_rate": 0.0,
     "standard_top1_rate": 0.8261
@@ -29,9 +29,9 @@
     "jira_recall": 1.0,
     "forbidden_jira_rate": 0.0,
     "no_runbook_clean_rate": 1.0,
-    "standard_precision": 0.7692,
+    "standard_precision": 0.8333,
     "standard_recall": 1.0,
-    "standard_attach_rate": 0.9286,
+    "standard_attach_rate": 0.8571,
     "jira_top1_rate": 1.0,
     "forbidden_top1_rate": 0.0,
     "standard_top1_rate": 0.8333
@@ -755,9 +755,9 @@
       "expect_valid": false,
       "got_valid": false,
       "retrieved_jira": [
+        "DBRE-258",
         "DBRE-288",
-        "DBRE-297",
-        "DBRE-252"
+        "DBRE-297"
       ],
       "shown_jira": [],
       "expected_jira": [],
@@ -771,7 +771,7 @@
       "attached_standard": null,
       "acceptable_standards": [],
       "required_standards": [],
-      "top_rerank_jira": 0.0003
+      "top_rerank_jira": 0.0008
     },
     {
       "id": "off-poem",
@@ -1078,8 +1078,8 @@
       "got_valid": true,
       "retrieved_jira": [
         "DBRE-184",
-        "DBRE-293",
-        "DBRE-142"
+        "DBRE-142",
+        "DBRE-263"
       ],
       "shown_jira": [
         "DBRE-184"
@@ -1389,7 +1389,7 @@
         "STD-CAP-06",
         "STD-CHG-07"
       ],
-      "attached_standard": "STD-PERF-02",
+      "attached_standard": null,
       "acceptable_standards": [],
       "required_standards": [],
       "top_rerank_jira": 0.0006
@@ -1943,7 +1943,7 @@
       "retrieved_standards": [
         "STD-PERF-02",
         "STD-CHG-07",
-        "STD-CONN-01"
+        "STD-UPG-08"
       ],
       "attached_standard": "STD-PERF-02",
       "acceptable_standards": [
