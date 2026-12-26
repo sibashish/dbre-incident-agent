@@ -512,11 +512,19 @@ The chunker writes everything the query-time strategies need, so the strategy ca
 
 | Record | Collection | Unit that is searched (embedded) | Unit that is sent to the LLM | Not embedded (metadata, shown in the answer) |
 |---|---|---|---|---|
-| **Jira ticket** | `kb_tickets` | **the whole ticket as one chunk**: header + summary + description + root cause + resolution (field-aware text, as in v1); a ticket longer than about 1,000 tokens (long descriptions or pasted logs) is split at its fields, never mid-field, with the header repeated on each part | the whole ticket | comments (shown in the references), status, priority, dates, engine, components, link |
+| **Jira ticket** | `kb_tickets` | **the whole ticket as one chunk**: header + summary + description + root cause + resolution (field-aware text, as in v1); a ticket longer than about 1,000 tokens (long descriptions or pasted logs) is split at its fields, never mid-field, with the header repeated on each part | the whole ticket | status, priority, dates, engine, components, link (**comments are embedded**, see "Comments hold the fix" below; they are also shown in the references) |
 | **Confluence page** (runbook, standard, design doc) | `kb_documents` | **128-token leaves** inside **512-token parents**, split on headings first (a heading starts a new chunk), with code blocks and tables kept whole; every sentence keeps `(doc_id, sentence_index)` | the matched leaf grown by the retrieval strategy: sentence window, parent (auto-merge) or the leaf itself (`context_strategy`, section 6) | page title, space, labels, owner, last updated, link |
 | **Google Doc** | `kb_documents` | as Confluence (exported as markdown) | as Confluence | as Confluence |
 
 Why the difference: a ticket is short and its meaning spans all its fields (symptom, cause, fix), so splitting it into sentences would separate the symptom from the fix; a runbook is long and a question usually targets one step or one section, so small search units find it precisely and the window or parent supplies the surrounding steps ("search small, send bigger").
+
+**Comments hold the fix (decided 2026-12-25).** In real Jira the resolution is often written as a comment, not in a resolution field, so a ticket whose fix is only in its comments would never match a question about that fix. Rules:
+- The embedded ticket text becomes: header + summary + description + root cause + resolution field (if any) + **the comments**, in date order, each prefixed with its date and author.
+- **Keep all comments** (decided 2026-12-25): no length, bot or status-change filter. Dropping comments risks losing the fix, and the noise is accepted until the evals show it hurts.
+- **Long threads:** a ticket still stays one record. If the text passes the ~1,000-token limit above, the split happens at comment boundaries (header repeated on each part), and search results are **grouped by ticket ID** so a ticket appears once. The gate and Section 1 always get the whole ticket.
+- The comments are still shown in Section 1 as stored; only what is searched changes.
+- Changing the embedded text changes the seed fingerprint: re-seed or re-ingest, re-run the evals and re-baseline (`compare_baseline.py` will report the seed change). Add golden cases whose answer is **only in a comment**, otherwise the effect cannot be measured.
+- **TODO (code):** (1) `seed_data.py` and the seed text builder: include comments in `content`; (2) the Jira connector (`sources/jira.py`) already reads comments, so pass them through to the record; (3) `run_ingestion()` (slice 6): comment-boundary split, group-by-ticket in search; (4) add the comment-only golden cases, re-seed every backend (`seed.py --reset`), re-run the evals and update the baselines; (5) update `CLAUDE.md` ("Seed data": comments are no longer metadata-only) in the same commit.
 
 Every chunk is embedded with a **header** (title › section, source, engine; section 3.5), and optionally with an **LLM-written context line** (section 4.2).
 
