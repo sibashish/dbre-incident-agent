@@ -39,6 +39,36 @@ services:
       postgres-pgvector:
         condition: service_healthy
 
+  # The same image as a web service (api.py): `docker compose --profile app up -d incident-api`, then http://localhost:8000/docs.
+  # Seed the store first (see incident-agent above). Set INCIDENT_API_KEY in .env to require an X-API-Key header.
+  incident-api:
+    build: .
+    image: sibashish/dbre-incident-agent:dev
+    profiles: ["app"]
+    entrypoint: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres-pgvector
+      DB_PORT: "5432"
+      EMBEDDING_CACHE: /app/.cache/embeddings.sqlite3
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"   # set API_HOST_PORT if 8000 is taken on the host
+    volumes:
+      - agent_cache:/app/.cache
+      - ~/.aws:/root/.aws:ro   # only the aurora target needs it (password from Secrets Manager)
+    networks:
+      - dbre_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres-pgvector:
+        condition: service_healthy
+
   dbre-toolbox:
     build:
       context: .

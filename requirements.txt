@@ -22,6 +22,10 @@ psycopg==3.3.9
 psycopg-pool==3.3.4
 langgraph-checkpoint-postgres==3.3.0   # PostgresSaver: incidents survive a restart (conversation.checkpointer: postgres)
 psycopg-binary==3.3.9
+fastapi==0.168.5   # api.py: HTTP API around the incident graph
+starlette==1.11.2
+uvicorn==0.58.0
+httpx==0.29.0   # TestClient in tests/test_api.py
 pyasn1==0.6.5
 pyasn1_modules==0.4.2
 pycparser==3.12
