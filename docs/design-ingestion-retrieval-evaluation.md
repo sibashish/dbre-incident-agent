@@ -746,6 +746,36 @@ Data residency: LangSmith cloud stores traces. Traces carry redacted text only, 
 | Google Drive live lookups | optional, same client pattern | per-tenant credentials |
 | **Ingestion** | **not MCP** | batch sync needs change feeds, deletes, raw content and its own paging and retries; REST APIs give all four, MCP tools usually don't |
 
+### 12.1 Where the MCP server runs: databases behind a network boundary
+
+In many companies the database cannot be reached from a laptop; work happens from a pod, a bastion host or a VPN-only network. A stdio MCP server (started by the client as a local process) would then run in the wrong place. The rule: **run the server where the data is, and let the agent reach it by URL.**
+
+| Option | When | Notes |
+|---|---|---|
+| **MCP server as a pod, streamable HTTP transport** | default for a customer cluster | sits next to the database with its own service account and a network policy; the agent connects to its internal URL; only the MCP port is exposed, never the database |
+| **The whole agent in the cluster** (API pod plus MCP pod) | FDE deployments, "data never leaves" | the engineer calls the API; the only outbound traffic is the LLM provider the customer allows; the Docker image and `k8s/` manifests are the delivery unit |
+| `kubectl port-forward` to the MCP pod | development only | depends on one engineer's session and credentials |
+| Bastion or jump host | when pods are not allowed for this | slower and harder to audit |
+
+What the customer's security team will ask for, so the server is built for it from the start:
+- **Read-only database user** (diagnostic views and `SELECT`), plus a SQL check that rejects anything but reads, query timeouts and row limits.
+- **Authentication on the MCP endpoint** (SSO or OAuth, not an open port). The caller's identity is carried through so the audit log shows who ran what.
+- **TLS and a network policy** that lets only the agent's pods reach the server.
+- **An audit log** of every tool call.
+
+Implementation: one setting (`mcp.transport: stdio | http`) selects the transport, the server is containerized with the same base image, and `k8s/` gains a deployment and service for it. stdio stays for local use with Claude Desktop and Claude Code.
+
+**Database credentials come from a secrets manager, never from the image, a config file or an environment variable.** The server reads them through a small credentials provider with these implementations, so the customer's choice does not change the server code:
+
+| Provider | How it works |
+|---|---|
+| **Vault dynamic credentials** (preferred) | Vault's database secrets engine creates a temporary read-only user per lease (for example 1 hour) from a read-only role and drops it when the lease ends; a leaked credential expires on its own and the audit trail names the pod that asked |
+| **Cloud IAM database authentication** | Aurora or RDS: the pod's IAM role mints a short-lived token; no password exists |
+| **Secrets Manager with rotation** | the password is stored and rotated; the server reads it at startup (the Aurora target already does this) |
+| Environment variables | local development only |
+
+The pod authenticates to Vault with its Kubernetes service account, so it carries no Vault token of its own; alternatively the External Secrets Operator or a Vault agent sidecar mounts the secret as a file and the server never learns where it came from. The server must survive expiry: on an authentication error or an expired lease it fetches fresh credentials and reconnects. The database role is read-only whatever the provider.
+
 ---
 
 ## 12a. Web interface (lightweight)
