@@ -665,6 +665,29 @@ The summary of internal findings above is one call over all approved records. Th
 
 **Tests.** Version extraction is pure Python, so it gets ordinary unit tests with many phrasings and no API calls. The ask-and-resume path is tested with a fake LLM. New golden cases for the LLM steps: a reopened ticket, a workaround-only ticket, a page written for an older version, and a missing or ambiguous version.
 
+### 8b. Outside knowledge with web search: tiered sources (decided 2026-12-27, not built)
+
+Section 2 answers from the symptom alone. Today its web search is off by default and limited to an official-sites allowlist, so a DBA who compares it with a browser answer built on forums and vendor blogs may find it thinner. The fix is wider sources with visible trust levels, not a promise of parity; whether it is enough is measured (below).
+
+**Tiers.** The allowlist (`web_search.domains`) becomes three named lists in `config/default.yaml`:
+
+| Tier | Examples | Shown as |
+|---|---|---|
+| `official` | `postgresql.org`, `dev.mysql.com`, `mariadb.com`, the cloud vendors' documentation | "official documentation" |
+| `expert` | `docs.percona.com`, Percona and other engineering blogs | "expert / vendor" |
+| `community` | `dba.stackexchange.com` (already allowed today), Stack Overflow, Reddit database communities (not yet tested: some sites block crawlers, so whether the search tool reads them is checked first) | "community, unverified" |
+
+**Tiers label sources; they do not route questions.** Claude's search tool takes one domain allowlist per request, so the hard controls are the domain list passed in each call, `max_uses` and the redaction. Two modes:
+- **A, one call with all tiers (default).** The prompt says to prefer official sources and to use community answers only when official ones do not cover the problem. Python maps every cited URL to its tier, so the labels are deterministic, not the model's claim. A claim that rests on community sources only carries a warning.
+- **B, escalation (`web_search.escalate: true`).** Call 1 allows `official` only. If it returns no citations, or says the sources do not cover the problem, call 2 widens to all tiers. Community content then appears only when official sources fail; the cost is a second call and more latency.
+- Not planned: routing by question type (an error code to the official docs, a best-practice question to the community). Classifying questions this way is brittle and would need its own evals.
+
+**Mode `open`.** For customers who allow it, `web_search.mode: open` can use Gemini's search grounding instead: more breadth, no domain control. Redaction still runs first.
+
+**On by default in the deployed service**, with the redaction and the "unverified" label unchanged. The cited URLs are listed under the answer with their tier.
+
+**Measuring confidence.** A blind comparison on about 20 real incidents puts Section 2 next to a browser Gemini answer with the sources hidden, and a DBA picks the better one. The result decides between mode A and B and whether the tiers need widening. The positioning does not depend on beating a browser at breadth: the system adds what a browser cannot see, namely the internal tickets and standards and the version-checked resolution.
+
 ---
 
 ## 9. RAG triad: decision
