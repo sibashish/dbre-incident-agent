@@ -42,6 +42,10 @@ Sources come from `search_sources(cfg)` (tickets, documents). A new table (scann
 - Fan-out after `plan`: `Send` per source
 - Conditional after `gate`: valid DB issue → `references`, else → `reject`
 
+## Planned: checked answer (not in the diagram yet)
+
+Between `gate` and `references` (design: section 8a of `design-ingestion-retrieval-evaluation.md`): `ensure_version` (Python reads the version from the symptom; if missing it calls `interrupt()` and the API answers `needs_version`), `check_ticket` (LLM, verdict from the comments), `check_document` (Python checks first, then LLM against the version), and an addendum listing the other relevant records unchecked. State gains `engine_version`, `ticket_check`, `document_check`. Update the diagram and this file when the nodes are built.
+
 ## Check after building
 
 `graph.get_graph().draw_mermaid()` must match the diagram above; any difference is a bug.
