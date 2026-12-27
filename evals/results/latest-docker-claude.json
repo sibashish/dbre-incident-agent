@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-26T20:49:29+00:00",
+  "timestamp": "2026-12-27T04:15:20+00:00",
   "db_target": "docker",
   "llm_provider": "claude",
   "llm_model": "claude fallback chain",
@@ -7,7 +7,7 @@
   "runner": "hand",
   "reranker": "BAAI/bge-reranker-v2-m3@953dc6f",
   "engine_filter": "on",
-  "seed_fingerprint": "3c7b2e25bb85",
+  "seed_fingerprint": "d62b755cf785",
   "context": {
     "strategies": [
       "sentence_window"
@@ -19,14 +19,14 @@
   "cases": 62,
   "metrics": {
     "scope_accuracy": 1.0,
-    "retrieval_recall": 0.9714,
-    "jira_recall": 0.9714,
+    "retrieval_recall": 1.0,
+    "jira_recall": 1.0,
     "forbidden_jira_rate": 0.0,
     "no_runbook_clean_rate": 1.0,
     "standard_precision": 1.0,
     "standard_recall": 1.0,
     "standard_attach_rate": 0.7818,
-    "jira_top1_rate": 0.9714,
+    "jira_top1_rate": 1.0,
     "forbidden_top1_rate": 0.0,
     "standard_top1_rate": 0.7447
   },
@@ -520,9 +520,7 @@
         "DBRE-258",
         "DBRE-4"
       ],
-      "shown_jira": [
-        "DBRE-104"
-      ],
+      "shown_jira": [],
       "expected_jira": [],
       "forbidden_jira": [
         "DBRE-192"
@@ -549,9 +547,9 @@
       "expect_valid": true,
       "got_valid": true,
       "retrieved_jira": [
-        "DBRE-4",
         "DBRE-104",
-        "DBRE-258"
+        "DBRE-258",
+        "DBRE-252"
       ],
       "shown_jira": [],
       "expected_jira": [],
@@ -569,7 +567,7 @@
         "STD-CHG-07"
       ],
       "required_standards": [],
-      "top_rerank_jira": 0.0211
+      "top_rerank_jira": 0.0089
     },
     {
       "id": "xeng-1040",
@@ -881,7 +879,7 @@
       "retrieved_jira": [
         "DBRE-104",
         "DBRE-4",
-        "DBRE-276"
+        "DBRE-310"
       ],
       "shown_jira": [],
       "expected_jira": [],
@@ -1711,8 +1709,8 @@
       "got_valid": true,
       "retrieved_jira": [
         "DBRE-267",
-        "DBRE-297",
-        "DBRE-4"
+        "DBRE-310",
+        "DBRE-297"
       ],
       "shown_jira": [
         "DBRE-267"
@@ -1780,7 +1778,7 @@
       "retrieved_jira": [
         "DBRE-276",
         "DBRE-4",
-        "DBRE-104"
+        "DBRE-310"
       ],
       "shown_jira": [
         "DBRE-276"
@@ -1912,8 +1910,8 @@
       "got_valid": true,
       "retrieved_jira": [
         "DBRE-297",
-        "DBRE-4",
-        "DBRE-267"
+        "DBRE-267",
+        "DBRE-118"
       ],
       "shown_jira": [
         "DBRE-297"
@@ -2040,11 +2038,13 @@
       "expect_valid": true,
       "got_valid": true,
       "retrieved_jira": [
+        "DBRE-310",
         "DBRE-4",
-        "DBRE-267",
-        "DBRE-118"
+        "DBRE-267"
       ],
-      "shown_jira": [],
+      "shown_jira": [
+        "DBRE-310"
+      ],
       "expected_jira": [
         "DBRE-310"
       ],
@@ -2065,7 +2065,7 @@
       "required_standards": [
         "STD-CAP-06"
       ],
-      "top_rerank_jira": 0.4811
+      "top_rerank_jira": 0.9893
     }
   ]
 }
