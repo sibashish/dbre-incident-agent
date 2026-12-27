@@ -32,6 +32,20 @@ flowchart LR
 
 Two LLM calls per question: the gate, and Section 2. Section 2 never sees the internal records, so a stale runbook can't leak into the advice; a record reaches the model only through `/compare <ID>`.
 
+### Reranker vs relevance gate
+
+Both check the retrieved documents against the question, before any answer exists. Neither checks an answer.
+
+| | Cross-encoder (reranker) | `RelevanceCheck` (gate) |
+|---|---|---|
+| Model | Local open-source model (`BAAI/bge-reranker-v2-m3`), not an LLM | Outside LLM (Gemini or Claude) |
+| Input | One pair at a time: symptom plus one document | The symptom plus all candidates together |
+| Output | A relevance score per document, used to reorder | A decision: valid DB issue or not, which one playbook, which tickets to keep |
+| Job | Rank: the best candidates come first | Filter and reject: drops false positives and off-topic questions |
+| Cost | Free and fast | An API call that costs money |
+
+The reranker orders the candidates; the gate decides which of them to use, or none. Checking an answer against its sources (a groundedness check) is a different step, after the answer is written, and is not built yet.
+
 ### Components and backends
 
 ```mermaid
