@@ -688,6 +688,25 @@ Section 2 answers from the symptom alone. Today its web search is off by default
 
 **Measuring confidence.** A blind comparison on about 20 real incidents puts Section 2 next to a browser Gemini answer with the sources hidden, and a DBA picks the better one. The result decides between mode A and B and whether the tiers need widening. The positioning does not depend on beating a browser at breadth: the system adds what a browser cannot see, namely the internal tickets and standards and the version-checked resolution.
 
+### 8c. Decisions that change over time: supersession (proposed 2026-12-28, not built)
+
+Similarity search ranks by match, not by date. When a team changes its mind (a standard replaced, a fix reversed, a runbook step revised), the old record can outrank the new one and the answer mixes both. This section adds a decision store with explicit replacement, independent of the source.
+
+**Tables.** `kb_decisions` (one row per firm decision extracted at ingest: `topic` for display and search text only, `decision`, `decided_on` (the date it was made, never the upload date), `quote`, `source_id`, `status` `active` / `superseded`, `project`, `confidence`) and `decision_relations` (`older_id`, `newer_id`, `relation`: `supersedes`, `partially_supersedes`, `confirms`, `contradicts`; `gate_reason`). The edges are the source of truth; `status` is derived. Source text stays in the normal collections (section 3.5) for citations.
+
+**Ingest.**
+1. Extract firm decisions only, each with its quote. Keep the original wording; do not paraphrase it.
+2. Candidates: hard filter on project (and access rights), then hybrid search on `"{topic}: {decision}"`, top 5 to 10. Topic is not a filter, because the LLM labels the same subject differently each time.
+3. A gate with a Pydantic schema judges the new decision against each candidate and returns the relation plus, for a partial one, the remaining scope. It compares `decided_on`, not ingestion order.
+4. One **rebuild function** over the connected `supersedes` / `partially_supersedes` edges sorts by `decided_on` and derives `status` and `superseded_by`. Late uploads get the same result as chronological ones: a record older than the active one is stored as already superseded, and a middle insertion is judged against both neighbours. Only new pairs call the LLM.
+5. Partial supersession retires the replaced scope and writes a new active row for what still holds (`derived_from` link). A reversal is a newer decision superseding the previous one.
+
+**Postgres.** Edge writes, the new row and the rebuild run in one transaction under `pg_advisory_xact_lock(hashtext(project))` (`FOR UPDATE` cannot lock rows that don't exist yet). Partial index `(project, decided_on) WHERE status = 'active'`, with the same condition on the vector index. Pinecone and Qdrant: `status` as filterable metadata, updated by the rebuild.
+
+**Query.** Decision questions search active rows only, state the change with dates, and cite the quote. Two active rows that disagree are shown as a conflict, not merged; no match means "no decision found". History questions return the chain by date. Questions about options or context use a separate route over the source collections, labelled "discussed, not decided".
+
+**Controls and tests.** Every edge keeps `gate_reason`; low-confidence verdicts go to a review list and an edge can be undone (the rebuild recomputes). The rebuild is pure Python: unit-test every arrival order of the same decisions and assert the active head never changes (oldest, newest, middle, partial, reversal, same day). Golden sequences for the gate go next to `triage_golden.json`.
+
 ---
 
 ## 9. RAG triad: decision
@@ -1061,3 +1080,4 @@ Steps 1–2 fit around the Academy courses; steps 3 onward follow the LCAE exam,
 10. "Show more": hint line + `/more` (default), or the interactive y/N prompt (`display.ask_before_more`)? And should newly shown items update the summary automatically?
 11. Chunk-context model: which local open-weight model (size vs quality vs ingestion time) and whether its gain justifies the ingestion cost, decided by the paraphrase eval and the golden set.
 12. Embedded unit for long documents: one sentence (single index serving windows, auto-merging and the combined mode) or ~128-token leaves; decided by the retrieval eval matrix in section 4.1.
+13. Supersession (section 8c): is "newest decision wins" always right, or can a decision be reversed without being recorded? If so, add a manual override or review flag.
