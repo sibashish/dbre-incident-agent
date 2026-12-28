@@ -254,6 +254,12 @@ def detect_engine_version(symptom: str, engine: str | None) -> str | None:
     return found.pop() if found else None
 
 
+def parse_version_answer(answer: str | None) -> str | None:
+    """The version in the engineer's reply to the version question; None for "I don't know" or anything without a number."""
+    match = re.search(r"\d+(?:\.\d+){0,2}", answer or "")
+    return match.group(0) if match else None
+
+
 def detect_ticket_engines(engine: str | None) -> set[str]:
     """Families a ticket's `engine` metadata covers. Empty means multi-engine (applies to any query)."""
     return {family for family, pattern in ENGINE_PATTERNS.items() if re.search(pattern, engine or "", re.IGNORECASE)}

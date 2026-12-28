@@ -89,6 +89,10 @@ class ConversationConfig(_Section):
     max_tool_calls: int
 
 
+class ChecksConfig(_Section):
+    ask_version: bool                   # ask the engineer for the database version when the symptom has none (needs a checkpointer)
+
+
 class IngestionConfig(_Section):
     chunk_tokens: int
     parent_tokens: int
@@ -108,6 +112,7 @@ class AppConfig(_Section):
     web_search: WebSearchConfig
     display: DisplayConfig
     conversation: ConversationConfig
+    checks: ChecksConfig
     ingestion: IngestionConfig
 
 

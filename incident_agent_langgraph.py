@@ -17,7 +17,7 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import InjectedState, ToolNode
-from langgraph.types import Send
+from langgraph.types import Command, Send, interrupt
 
 from config import AppConfig, load_config
 from helper.checkpoint_helper import build_checkpointer
@@ -26,6 +26,8 @@ from helper.llm import call_llm
 from helper.reranker_helper import is_reranker_enabled, is_reranker_installed
 from vectordb_rag_troubleshooting import (
     GUIDANCE_SYSTEM_INSTRUCTION,
+    VERSION_AMBIGUOUS,
+    VERSION_PATTERNS,
     WEB_GUIDANCE_RULES,
     RelevanceCheck,
     SearchSource,
@@ -37,6 +39,8 @@ from vectordb_rag_troubleshooting import (
     compose_internal_references,
     compose_web_sources,
     detect_engine_family,
+    detect_engine_version,
+    parse_version_answer,
     query_sources,
     redact_secrets,
     run_search_and_gate,
@@ -51,6 +55,10 @@ from vectordb_rag_troubleshooting import (
 )
 
 NO_INCIDENT_MESSAGE = "There is no open incident on this thread. Start with a symptom."
+VERSION_QUESTIONS = {
+    "missing": "Which {engine} version is affected? Give a version such as 8.0.36, or say I don't know.",
+    "ambiguous": "The symptom names more than one {engine} version. Which one has the problem? Give a version such as 8.0.36, or say I don't know.",
+}
 FOLLOWUP_TOOL_RULES = (
     "You can look things up with read-only tools. Use them only when the question needs internal records or a new "
     "search; otherwise answer from the conversation. Search results are unvetted candidates: say which record each "
@@ -76,7 +84,8 @@ class IncidentState(TypedDict, total=False):
     """What flows between the nodes; each node returns only the keys it sets."""
     symptom: str
     engine: str | None
-    source: SearchSource                                # input of one search_source branch (set by Send)
+    engine_version: str | None                          # from the symptom or the engineer's answer; None = unknown
+    source: SearchSource                               # input of one search_source branch (set by Send)
     hits: Annotated[dict[str, list[dict]], merge_hits]  # written by the parallel searches
     ticket_hits: list[dict]
     document_hits: list[dict]
@@ -257,8 +266,26 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         )
         return {"gate": decision}
 
-    def route_after_gate(state: IncidentState) -> Literal["references", "reject"]:
-        return "references" if state["gate"].is_valid_db_issue else "reject"
+    def route_after_gate(state: IncidentState) -> Literal["ensure_version", "reject"]:
+        return "ensure_version" if state["gate"].is_valid_db_issue else "reject"
+
+    can_ask_version = checkpointer is not None and cfg.checks.ask_version   # interrupt() needs a checkpointer
+
+    def ensure_version(state: IncidentState) -> IncidentState:
+        """The database version, found in Python; asked of the engineer only when the symptom has none or two.
+        After the gate, so an off-topic question never gets a version prompt."""
+        engine = state.get("engine")
+        if engine not in VERSION_PATTERNS:   # no checks for this engine (or none detected): nothing to ask
+            return {}
+        version = detect_engine_version(state["symptom"], engine)
+        if version not in (None, VERSION_AMBIGUOUS):
+            return {"engine_version": version}
+        if not can_ask_version:
+            return {"engine_version": None}
+        reason = "ambiguous" if version == VERSION_AMBIGUOUS else "missing"
+        # the node runs again from the top when resumed; the detection above is cheap and gives the same result
+        answer = interrupt({"needs_version": True, "engine": engine, "reason": reason, "question": VERSION_QUESTIONS[reason].format(engine=engine)})
+        return {"engine_version": parse_version_answer(answer)}
 
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored (no LLM)."""
@@ -388,6 +415,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_node("search_source", search_source)
     graph.add_node("join", join)
     graph.add_node("gate", gate)
+    graph.add_node("ensure_version", ensure_version)
     graph.add_node("references", references)
     graph.add_node("guidance", guidance)
     graph.add_node("reject", reject)
@@ -396,7 +424,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_conditional_edges("plan", fan_out, ["search_source"])
     graph.add_edge("search_source", "join")
     graph.add_edge("join", "gate")
-    graph.add_conditional_edges("gate", route_after_gate, {"references": "references", "reject": "reject"})
+    graph.add_conditional_edges("gate", route_after_gate, {"ensure_version": "ensure_version", "reject": "reject"})
+    graph.add_edge("ensure_version", "references")
     graph.add_edge("references", "lookup_sources")
     graph.add_edge("lookup_sources", "guidance")
     graph.add_edge("guidance", END)
@@ -414,6 +443,23 @@ def run_incident(symptom: str, cfg: AppConfig, graph=None, thread_id: str = "inc
     """One incident through the graph (Sections 1 and 2). Pass a graph built with a checkpointer to ask follow-ups later."""
     graph = graph or build_incident_graph(cfg)
     return graph.invoke({"symptom": symptom}, config={"configurable": {"thread_id": thread_id}})
+
+
+def pending_question(state: dict) -> dict | None:
+    """The version question a run stopped at (`needs_version`, `engine`, `reason`, `question`), or None when it finished."""
+    interrupts = state.get("__interrupt__")
+    return interrupts[0].value if interrupts else None
+
+
+def saved_question(graph, thread_id: str) -> dict | None:
+    """The same question for a thread that is waiting from an earlier session or request."""
+    interrupts = graph.get_state({"configurable": {"thread_id": thread_id}}).interrupts
+    return interrupts[0].value if interrupts else None
+
+
+def resume_incident(graph, thread_id: str, version: str | None) -> IncidentState:
+    """Answer the version question ("8.0.36", or anything without a number for "I don't know") and run on to Section 2."""
+    return graph.invoke(Command(resume=version or ""), config={"configurable": {"thread_id": thread_id}})
 
 
 def run_followup(graph, question: str, thread_id: str = "incident-1") -> str:
@@ -525,6 +571,18 @@ def run_conversation(graph, thread_id: str, cfg: AppConfig) -> str:
             return action
 
 
+def answer_version_question(graph, thread_id: str, pending: dict, ask=input) -> IncidentState:
+    """Asks the engineer the version question until the graph has none left; returns the finished state."""
+    while pending:
+        try:
+            answer = ask(f"\n{pending['question']} ")
+        except EOFError:
+            answer = ""
+        state = resume_incident(graph, thread_id, answer)
+        pending = pending_question(state)
+    return state
+
+
 def run_shell(cfg: AppConfig, graph, first_symptom: str | None = None, resume_thread: str | None = None) -> None:
     """One incident per symptom, each on its own thread, then its follow-up conversation.
     resume_thread reopens an incident saved by the postgres checkpointer instead of starting a new one."""
@@ -533,6 +591,9 @@ def run_shell(cfg: AppConfig, graph, first_symptom: str | None = None, resume_th
         if not saved:
             print(f"No saved incident named {resume_thread} (conversation.checkpointer must be postgres).")
             return
+        waiting = saved_question(graph, resume_thread)
+        if waiting:   # the earlier session stopped at the version question
+            saved = answer_version_question(graph, resume_thread, waiting)
         if show_incident(saved, cfg) and run_conversation(graph, resume_thread, cfg) == "exit":
             print("Exiting the incident assistant.")
             return
@@ -543,6 +604,8 @@ def run_shell(cfg: AppConfig, graph, first_symptom: str | None = None, resume_th
         thread_id = f"incident-{uuid.uuid4().hex[:8]}"
         print(f"Incident thread: {thread_id} (reopen later with --resume {thread_id} and conversation.checkpointer=postgres)")
         state = run_incident(symptom, cfg, graph=graph, thread_id=thread_id)
+        if pending := pending_question(state):
+            state = answer_version_question(graph, thread_id, pending)
         if show_incident(state, cfg) and run_conversation(graph, thread_id, cfg) == "exit":
             break
         print("\n" + "-" * 65)

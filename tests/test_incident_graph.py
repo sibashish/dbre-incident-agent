@@ -5,7 +5,7 @@ from config import load_config
 from incident_agent_langgraph import SearchSource, build_incident_graph, merge_hits
 from vectordb_rag_troubleshooting import build_gate_prompt, select_approved, to_relevance_check
 
-CFG = load_config(environ={})
+CFG = load_config(environ={}, overrides=["checks.ask_version=false"])   # the version question has its own tests
 
 
 def _hit(hit_id: str) -> dict:
@@ -92,7 +92,7 @@ def test_threads_are_separate_incidents(monkeypatch):
 def test_long_conversation_is_summarised_and_the_first_exchange_stays(monkeypatch):
     llm_calls: list[dict] = []
     _fake_valid_incident(monkeypatch, llm_calls)
-    cfg = load_config(environ={}, overrides=["conversation.summarize_after=6", "conversation.keep_last_messages=2"])
+    cfg = load_config(environ={}, overrides=["checks.ask_version=false", "conversation.summarize_after=6", "conversation.keep_last_messages=2"])
     graph = build_incident_graph(cfg, checkpointer=MemorySaver())
     agent.run_incident("MySQL replica lag keeps growing", cfg, graph=graph, thread_id="t")
     for n in range(3):
@@ -139,7 +139,7 @@ def _react_graph(monkeypatch, model: ScriptedChatModel, overrides: list[str] | N
               "metadata": {"jira_ref": "DBRE-1", "engine": "MySQL", "status": "Resolved"}, "score": 1.0}
     monkeypatch.setattr(rag, "query_candidates", lambda symptom, table_name, **kw: [ticket] if "tickets" in table_name else [])
     monkeypatch.setattr(agent, "init_chat_model", lambda name: model)
-    cfg = load_config(environ={}, overrides=["conversation.followup_mode=react", *(overrides or [])])
+    cfg = load_config(environ={}, overrides=["checks.ask_version=false", "conversation.followup_mode=react", *(overrides or [])])
     graph = build_incident_graph(cfg, checkpointer=MemorySaver())
     agent.run_incident("MySQL replica lag keeps growing", cfg, graph=graph, thread_id="t")
     return graph, llm_calls
@@ -252,7 +252,7 @@ def test_guidance_redacts_the_symptom_before_the_web_search(monkeypatch):
         return {"text": "web answer", "sources": [{"title": "MySQL docs", "url": "https://dev.mysql.com/x"}], "errors": []}
 
     monkeypatch.setattr(agent, "call_claude_web_search", fake_web)
-    cfg = load_config(environ={}, overrides=["web_search.enabled=true", "llm.provider=claude"])
+    cfg = load_config(environ={}, overrides=["checks.ask_version=false", "web_search.enabled=true", "llm.provider=claude"])
     graph = build_incident_graph(cfg, checkpointer=MemorySaver())
     state = agent.run_incident("replica db01.prod.corp lag at 10.0.3.7 password=hunter2", cfg, graph=graph, thread_id="t")
     assert "hunter2" not in seen["prompt"] and "10.0.3.7" not in seen["prompt"] and "db01.prod.corp" not in seen["prompt"]
@@ -266,7 +266,7 @@ def test_web_search_is_skipped_for_gemini(monkeypatch):
     llm_calls: list[dict] = []
     _fake_valid_incident(monkeypatch, llm_calls)
     monkeypatch.setattr(agent, "call_claude_web_search", lambda **k: (_ for _ in ()).throw(AssertionError("no web search")))
-    cfg = load_config(environ={}, overrides=["web_search.enabled=true", "llm.provider=gemini"])
+    cfg = load_config(environ={}, overrides=["checks.ask_version=false", "web_search.enabled=true", "llm.provider=gemini"])
     assert agent.run_incident("MySQL replica lag", cfg)["guidance"] == "reply 1"
 
 
