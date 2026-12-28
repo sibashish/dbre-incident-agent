@@ -42,6 +42,15 @@ ENGINE_PATTERNS = {
     "sqlserver": r"\bsql server\b|\bmssql\b",
 }
 
+# Version numbers by engine family, for the checked answer (design 8a): "MySQL 8.0.35", "mysql8", "PG16",
+# "PostgreSQL 16.2", "version 8.0". Only the families the checks cover.
+_VERSION = r"v?(\d+(?:\.\d+){0,2})\b"
+VERSION_PATTERNS = {
+    "mysql": rf"\b(?:mysql|mariadb|percona)[\s:_-]{{0,2}}{_VERSION}|\bversion\s+{_VERSION}",
+    "postgres": rf"\b(?:postgres(?:ql)?|psql|pg)[\s:_-]{{0,2}}{_VERSION}|\bversion\s+{_VERSION}",
+}
+VERSION_AMBIGUOUS = "ambiguous"
+
 # Patterns removed from the symptom before a web-search call, so hostnames, addresses and secrets
 # never end up in a search query. Order matters: specific patterns first.
 REDACTIONS = (
@@ -229,6 +238,20 @@ def detect_engine_family(query: str) -> str | None:
     """The one engine family the query names, or None when it names none or several."""
     found = {family for family, pattern in ENGINE_PATTERNS.items() if re.search(pattern, query, re.IGNORECASE)}
     return found.pop() if len(found) == 1 else None
+
+
+def detect_engine_version(symptom: str, engine: str | None) -> str | None:
+    """The one version of `engine` the symptom names ("8.0.35", "8.0", "16"), None when it names none,
+    or VERSION_AMBIGUOUS when it names two (primary 8.0, replica 5.7). "8.0" and "8.0.35" count as one."""
+    if engine not in VERSION_PATTERNS:
+        return None
+    # each pattern alternative has its own group, so take whichever one matched
+    found = {next(g for g in m.groups() if g) for m in re.finditer(VERSION_PATTERNS[engine], symptom, re.IGNORECASE)}
+    # keep only the most specific form of each version: "8.0" is dropped when "8.0.35" is also named
+    found = {v for v in found if not any(o != v and o.startswith(v + ".") for o in found)}
+    if len(found) > 1:
+        return VERSION_AMBIGUOUS
+    return found.pop() if found else None
 
 
 def detect_ticket_engines(engine: str | None) -> set[str]:
