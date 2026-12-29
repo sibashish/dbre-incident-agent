@@ -690,6 +690,8 @@ Section 2 answers from the symptom alone. Today its web search is off by default
 
 ### 8c. Decisions that change over time: supersession (proposed 2026-12-28, not built)
 
+> **Design only.** This is built in the private product, not in this repo (decided 2026-12-28).
+
 Similarity search ranks by match, not by date. When a team changes its mind (a standard replaced, a fix reversed, a runbook step revised), the old record can outrank the new one and the answer mixes both. This section adds a decision store with explicit replacement, independent of the source.
 
 **Tables.** `kb_decisions` (one row per firm decision extracted at ingest: `topic` for display and search text only, `decision`, `decided_on` (the date it was made, never the upload date), `quote`, `source_id`, `status` `active` / `superseded`, `project`, `confidence`) and `decision_relations` (`older_id`, `newer_id`, `relation`: `supersedes`, `partially_supersedes`, `confirms`, `contradicts`; `gate_reason`). The edges are the source of truth; `status` is derived. Source text stays in the normal collections (section 3.5) for citations.
