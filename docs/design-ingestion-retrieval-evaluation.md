@@ -829,6 +829,29 @@ The pod authenticates to Vault with its Kubernetes service account, so it carrie
 
 ---
 
+### 12.3 Secrets: API keys and tokens from Vault (decided 2026-12-29, not built; build tracker A17)
+
+One rule for every credential the system uses: the Jira, Confluence and Notion tokens, the LLM and embedding keys, the Pinecone key, the database credentials of 12.1 and the `credentials_ref` of the cluster inventory. **Code and config hold a reference, never the value**, and one small resolver turns the reference into the secret at the moment it is needed.
+
+**References.** A setting names where its secret lives: `env:ATLASSIAN_API_TOKEN`, `file:/var/run/secrets/atlassian/token`, `vault:secret/data/acme/atlassian#api_token` (KV v2 path, then the field) or `awssm:arn:aws:secretsmanager:...#password`. A bare name is read as `env:` so today's `.env` setups keep working.
+
+**The resolver** (`secrets.py`, plain functions): `get_secret(ref) -> str`, with these providers behind it.
+
+| Provider | Use | Notes |
+|---|---|---|
+| `env` | laptop and local Docker | the default; `.env` is gitignored |
+| `file` | pods where the External Secrets Operator or a Vault agent sidecar mounts the secret | read at each use, so a rotated file is picked up |
+| `vault` | the preferred hosted provider | KV v2 for API tokens; the database secrets engine for short-lived database users (12.1) |
+| `awssm` | AWS customers | what the Aurora target already uses |
+
+**How the agent authenticates to Vault.** In a pod, with the Kubernetes auth method: the pod's service account token is exchanged for a short-lived Vault token (`POST /v1/auth/kubernetes/login`, a role bound to the service account and namespace). The pod holds no standing Vault token. On a laptop, the engineer's own `vault login` token (`VAULT_TOKEN`) is used. `VAULT_ADDR` (and `VAULT_NAMESPACE` for Enterprise) come from the environment.
+
+**Per tenant, least privilege.** Paths are `secret/data/<tenant_id>/<source>`; the Vault policy of a tenant's role can read only its own prefix, so a bug cannot read another tenant's token (it matches the tenant isolation rule of section 3). The sync job's role is read-only on the source tokens; the answering path has no access to them at all.
+
+**Caching and expiry.** Values are cached in memory for `secrets.cache_ttl_seconds` (default 300) and never written to disk, logs or traces. On a 401 or 403 from the source, or an expired Vault lease, the caller drops the cached value, fetches once more and retries once, so a rotated token or a renewed lease needs no restart. Vault down on first use: the run fails with a clear message naming the reference, not the value. Vault down after startup: the cached value keeps working until its TTL, then the same message.
+
+**Rules.** Secret values are redacted in logs and LangSmith traces (the existing `redact_secrets` patterns are extended to the tokens' shapes). Evals and unit tests use a fake provider. The resolver is generic, so it belongs to the core (type G), not the database pack.
+
 ### 12.2 Code execution and sandboxes (decided 2026-12-29)
 
 **No code sandbox is needed today, and none is planned.** The agent runs a fixed set of read-only tools (retrieval, the ticket and document checks, and later the diagnostics MCP server of 12.1, which rejects anything but reads). It never runs code the model wrote, so the risk a code sandbox contains does not exist in this design. LangSmith Sandboxes (managed microVMs for running agent-generated or untrusted code) are therefore not used.
