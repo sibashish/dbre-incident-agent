@@ -25,6 +25,7 @@ class StoreConfig(_Section):
     tickets_table: str
     documents_table: str
     sources_table: str
+    sync_state_table: str
 
 
 class LlmConfig(_Section):
@@ -104,6 +105,7 @@ class IngestionConfig(_Section):
     exclude_title_prefixes: list[str]
     exclude_titles: list[str]
     category_rules: dict[str, str]      # page title prefix -> how_to | standard | supporting
+    sync_overlap_minutes: int           # an incremental sync starts this long before its cursor, so late-landing changes are caught
     category_llm: bool                  # last resort for pages with no label and no matching rule
 
 

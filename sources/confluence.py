@@ -4,7 +4,7 @@ from typing import Iterator
 
 import requests
 
-from sources.base import Cursor, LifecycleConfig, SourceDocument, Tenant
+from sources.base import Cursor, LifecycleConfig, SourceDocument, Tenant, with_overlap
 from sources.jira import parse_time
 
 KINDS = ("how_to", "standard", "supporting")  # the document categories of the design; a label picks one
@@ -86,6 +86,7 @@ class ConfluenceConnector:
     def __init__(self, base_url: str, email: str, api_token: str, space_key: str, session=None):
         self.base_url = base_url.rstrip("/")
         self.space_key = space_key
+        self.scope = space_key
         self.auth = (email, api_token)
         self.session = session or requests
 
@@ -129,8 +130,10 @@ class ConfluenceConnector:
     def seed_full(self, tenant: Tenant) -> list[SourceDocument]:
         return list(self.fetch(tenant, None))
 
-    def sync_incremental(self, tenant: Tenant, since: Cursor) -> list[SourceDocument]:
-        raise NotImplementedError("slice 3: incremental sync")
+    def sync_incremental(self, tenant: Tenant, since: Cursor, overlap_minutes: int = 15) -> list[SourceDocument]:
+        """Pages whose latest version is after the cursor, minus the overlap window. The page list is read in full and
+        filtered here, so a change is never missed; sorting by date and stopping early is a later optimisation."""
+        return list(self.fetch(tenant, with_overlap(since, overlap_minutes)))
 
     def retire_obsolete(self, tenant: Tenant, cfg: LifecycleConfig) -> list[SourceDocument]:
         raise NotImplementedError("slice 5: obsolete and deleted records")

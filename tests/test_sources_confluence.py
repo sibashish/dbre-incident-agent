@@ -89,3 +89,11 @@ def test_a_new_version_changes_the_hash():
     first = connector({PAGES: {"results": [page("1", "A", body="<p>one</p>")]}})[0].seed_full(TENANT)[0]
     second = connector({PAGES: {"results": [page("1", "A", body="<p>one two</p>")]}})[0].seed_full(TENANT)[0]
     assert first.content_hash != second.content_hash
+
+
+def test_incremental_sync_returns_only_pages_changed_after_the_cursor_minus_the_overlap():
+    old, near, new = (page("1", "Old", "2026-12-20T00:00:00.000Z"), page("2", "Near", "2026-12-23T23:50:00.000Z"),
+                      page("3", "New", "2026-12-24T10:00:00.000Z"))
+    conn, _ = connector({PAGES: {"results": [old, near, new]}})
+    titles = [d.title for d in conn.sync_incremental(TENANT, "2026-12-24T00:00:00+00:00", overlap_minutes=15)]
+    assert titles == ["Near", "New"] and conn.scope == "DBRE"   # "Near" landed 10 minutes before the cursor

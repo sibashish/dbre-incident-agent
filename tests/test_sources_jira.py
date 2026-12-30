@@ -54,8 +54,9 @@ def comment(author, created, value):
 
 
 class FakeSession:
-    def __init__(self, pages, gets=None):
+    def __init__(self, pages, gets=None, timezone="UTC"):
         self.pages, self.calls, self.gets, self.get_urls = pages, [], gets or {}, []
+        self.gets.setdefault("/myself", {"timeZone": timezone})
 
     def get(self, url, auth, timeout):
         self.get_urls.append(url)
@@ -76,8 +77,8 @@ class FakeSession:
         return Response()
 
 
-def connector(pages, gets=None):
-    session = FakeSession(pages, gets)
+def connector(pages, gets=None, timezone="UTC"):
+    session = FakeSession(pages, gets, timezone)
     return JiraConnector("https://x.atlassian.net/", "me@example.com", "token", "DBRE", session), session
 
 
@@ -135,3 +136,16 @@ def test_the_search_asks_for_the_root_cause_field():
     jira, session = connector([{"issues": []}])
     list(jira.fetch(TENANT, None))
     assert "customfield_10050" in session.calls[0]["fields"] and "comment" in session.calls[0]["fields"]
+
+
+def test_the_cursor_is_converted_to_the_jira_users_timezone_for_jql():
+    jira, session = connector([{"issues": []}], timezone="America/Los_Angeles")
+    list(jira.fetch(TENANT, "2026-12-24T18:00:00+00:00"))   # 10:00 in Los Angeles in December
+    assert 'updated >= "2026-12-24 10:00"' in session.calls[0]["jql"]
+
+
+def test_incremental_sync_starts_before_the_cursor_by_the_overlap_window():
+    jira, session = connector([{"issues": [issue("DBRE-3")]}])
+    docs = jira.sync_incremental(TENANT, "2026-12-24T10:00:00+00:00", overlap_minutes=15)
+    assert [d.doc_id for d in docs] == ["acme:jira:DBRE-3"]
+    assert 'updated >= "2026-12-24 09:45"' in session.calls[0]["jql"] and jira.scope == "DBRE"

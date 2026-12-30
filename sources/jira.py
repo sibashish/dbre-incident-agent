@@ -1,10 +1,11 @@
 """Jira Cloud connector: full load of one project (REST v3), Atlassian Document Format to markdown."""
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterator
+from zoneinfo import ZoneInfo
 
 import requests
 
-from sources.base import Cursor, LifecycleConfig, SourceDocument, Tenant
+from sources.base import Cursor, LifecycleConfig, SourceDocument, Tenant, with_overlap
 
 FIELDS = ["summary", "description", "labels", "status", "resolution", "issuetype", "priority", "components",
           "created", "updated", "comment"]
@@ -77,6 +78,8 @@ class JiraConnector:
     def __init__(self, base_url: str, email: str, api_token: str, project: str, session=None):
         self.base_url = base_url.rstrip("/")
         self.project = project
+        self.scope = project
+        self._timezone: str | None = None
         self.auth = (email, api_token)
         self.session = session or requests
         self._root_cause_id: str | None = None
@@ -115,7 +118,7 @@ class JiraConnector:
         return "\n\n".join(filter(None, parts))
 
     def fetch(self, tenant: Tenant, since: Cursor | None) -> Iterator[SourceDocument]:
-        jql = f"project = {self.project}" + (f' AND updated >= "{since}"' if since else "") + " ORDER BY updated ASC"
+        jql = f"project = {self.project}" + (f' AND updated >= "{self.jql_time(since)}"' if since else "") + " ORDER BY updated ASC"
         token = None
         while True:
             fields = FIELDS + ([self.root_cause_field_id()] if self.root_cause_field_id() else [])
@@ -146,11 +149,23 @@ class JiraConnector:
                       "components": sorted(c["name"] for c in fields.get("components", [])),
                       "created": fields["created"]})
 
+    def jql_time(self, since: Cursor) -> str:
+        """JQL reads "yyyy-MM-dd HH:mm" in the timezone of the user whose token we use, not in UTC, so the cursor is
+        converted. Reading it from the account avoids a silent gap of hours when the account is not on UTC."""
+        if self._timezone is None:
+            response = self.session.get(f"{self.base_url}/rest/api/3/myself", auth=self.auth, timeout=20)
+            response.raise_for_status()
+            self._timezone = response.json().get("timeZone") or "UTC"
+        moment = datetime.fromisoformat(since)
+        moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(ZoneInfo(self._timezone)).strftime("%Y-%m-%d %H:%M")
+
     def seed_full(self, tenant: Tenant) -> list[SourceDocument]:
         return list(self.fetch(tenant, None))
 
-    def sync_incremental(self, tenant: Tenant, since: Cursor) -> list[SourceDocument]:
-        raise NotImplementedError("slice 3: incremental sync")
+    def sync_incremental(self, tenant: Tenant, since: Cursor, overlap_minutes: int = 15) -> list[SourceDocument]:
+        """Issues updated since the cursor, minus the overlap window. A comment or a status change moves `updated`."""
+        return list(self.fetch(tenant, with_overlap(since, overlap_minutes)))
 
     def retire_obsolete(self, tenant: Tenant, cfg: LifecycleConfig) -> list[SourceDocument]:
         raise NotImplementedError("slice 5: obsolete and deleted records")

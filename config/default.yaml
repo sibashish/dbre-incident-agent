@@ -14,6 +14,7 @@ store:
   tickets_table: kb_tickets   # [storage] Jira-style tickets (vectors)
   documents_table: kb_documents   # [storage] Confluence-style playbooks (vectors)
   sources_table: kb_sources   # [storage] one row per ticket or document (Postgres only)
+  sync_state_table: sync_state   # [storage] one row per tenant, source and project or space: the sync cursor (Postgres only)
 
 llm:
   provider: gemini            # gemini | claude (embeddings always use Gemini)
@@ -90,4 +91,5 @@ ingestion:                    # [storage] changing any of these needs `python -m
   category_rules:             # a page's category is its Confluence label (how_to | standard | supporting); without one, these title prefixes decide
     "STD-": standard
     "RB-": how_to
+  sync_overlap_minutes: 15    # incremental sync: start this long before the saved cursor (JQL has minute precision; the content hash skips unchanged records)
   category_llm: true          # a page with no label and no matching rule is classified by the LLM (title and opening text); false: "supporting"

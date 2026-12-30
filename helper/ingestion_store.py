@@ -121,6 +121,46 @@ def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: st
     return len(searchable)
 
 
+def create_sync_state_table(table_name: str, db_target: DbTarget | None = None) -> None:
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {table_name} (
+                    tenant_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    cursor TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (tenant_id, source, scope)
+                );
+                """
+            )
+        conn.commit()
+
+
+def read_cursor(table_name: str, tenant_id: str, source: str, scope: str, db_target: DbTarget | None = None) -> str | None:
+    """The saved sync cursor of one tenant, source and project or space; None before the first sync."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT cursor FROM {table_name} WHERE tenant_id = %s AND source = %s AND scope = %s;",
+                        (tenant_id, source, scope))
+            row = cur.fetchone()
+            return row[0] if row else None
+
+
+def write_cursor(table_name: str, tenant_id: str, source: str, scope: str, cursor: str,
+                 db_target: DbTarget | None = None) -> None:
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO {table_name} (tenant_id, source, scope, cursor) VALUES (%s, %s, %s, %s) "
+                f"ON CONFLICT (tenant_id, source, scope) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = now();",
+                (tenant_id, source, scope, cursor),
+            )
+        conn.commit()
+
+
 def delete_document(doc_id: str, table_name: str, db_target: DbTarget | None = None) -> None:
     """Removes every row of one document (tombstone: deleted at the source)."""
     with build_pg_connection(register_vec=False, db_target=db_target) as conn:
@@ -130,8 +170,9 @@ def delete_document(doc_id: str, table_name: str, db_target: DbTarget | None = N
         conn.commit()
 
 
-def reset_source(table_name: str, sources_table: str, source_system: str, db_target: DbTarget | None = None) -> None:
-    """Drops the table with its parents and sentences, and removes that source's rows from kb_sources."""
+def reset_source(table_name: str, sources_table: str, source_system: str, db_target: DbTarget | None = None,
+                 sync_state_table: str | None = None) -> None:
+    """Drops the table with its parents and sentences, removes that source's rows from kb_sources and its sync cursors."""
     with build_pg_connection(register_vec=False, db_target=db_target) as conn:
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
@@ -139,6 +180,10 @@ def reset_source(table_name: str, sources_table: str, source_system: str, db_tar
             cur.execute("SELECT to_regclass(%s);", (sources_table,))
             if cur.fetchone()[0] is not None:
                 cur.execute(f"DELETE FROM {sources_table} WHERE source_system = %s;", (source_system,))
+            if sync_state_table:
+                cur.execute("SELECT to_regclass(%s);", (sync_state_table,))
+                if cur.fetchone()[0] is not None:
+                    cur.execute(f"DELETE FROM {sync_state_table} WHERE source = %s;", (source_system,))
         conn.commit()
 
 

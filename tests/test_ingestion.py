@@ -18,15 +18,27 @@ def make_doc(source: str, native_id: str, title: str, body: str = "Check the que
 
 
 class FakeConnector:
-    def __init__(self, docs):
-        self.docs = docs
+    scope = "DBRE"
+
+    def __init__(self, docs, source="jira"):
+        self.docs, self.source, self.calls = docs, source, []
 
     def seed_full(self, tenant):
+        self.calls.append("full")
+        return self.docs
+
+    def sync_incremental(self, tenant, since, overlap_minutes=15):
+        self.calls.append(("incremental", since, overlap_minutes))
         return self.docs
 
 
-def fake_storage(monkeypatch, known):
+def fake_storage(monkeypatch, known, cursor=None):
     stored, sources = [], []
+    saved = {"cursor": cursor, "writes": []}
+    monkeypatch.setattr(ingestion, "create_sync_state_table", lambda *a, **k: None)
+    monkeypatch.setattr(ingestion, "read_cursor", lambda *a, **k: saved["cursor"])
+    monkeypatch.setattr(ingestion, "write_cursor", lambda table, tenant, source, scope, value, **k: saved["writes"].append(value))
+    monkeypatch.setattr(ingestion, "_saved", saved, raising=False)
     monkeypatch.setattr(ingestion, "create_ingestion_tables", lambda *a, **k: None)
     monkeypatch.setattr(ingestion, "create_sources_table", lambda *a, **k: None)
     monkeypatch.setattr(ingestion, "stored_hashes", lambda *a, **k: known)
@@ -107,3 +119,47 @@ def test_the_llm_decides_when_there_is_no_label_and_no_rule_and_it_can_be_switch
 def test_tickets_keep_their_issue_type():
     ticket = make_doc("jira", "DBRE-1", "DBRE-1: x")
     assert ingestion.categorize(ticket, CFG.ingestion, classify=lambda d: "standard") == "x"
+
+
+def test_the_first_run_is_full_and_saves_the_newest_updated_time_as_the_cursor(monkeypatch):
+    docs = [make_doc("jira", "DBRE-1", "DBRE-1: a"), make_doc("jira", "DBRE-2", "DBRE-2: b")]
+    docs[1].updated_at = datetime(2026, 12, 5, 8, 30)
+    fake_storage(monkeypatch, {})
+    conn = FakeConnector(docs)
+    report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert conn.calls == ["full"] and report.mode == "full" and report.cursor == "2026-12-05T08:30:00"
+    assert ingestion._saved["writes"] == ["2026-12-05T08:30:00"]
+
+
+def test_a_saved_cursor_makes_the_next_run_incremental_with_the_overlap(monkeypatch):
+    docs = [make_doc("jira", "DBRE-1", "DBRE-1: a")]   # updated 2026-12-01, before the cursor: it re-appeared because of the overlap
+    fake_storage(monkeypatch, {docs[0].doc_id: docs[0].content_hash}, cursor="2026-12-02T00:00:00")
+    conn = FakeConnector(docs)
+    report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert conn.calls == [("incremental", "2026-12-02T00:00:00", CFG.ingestion.sync_overlap_minutes)]
+    assert report.mode == "incremental" and report.skipped == 1 and report.cursor == "2026-12-02T00:00:00"
+    assert ingestion._saved["writes"] == []   # the cursor never moves back
+
+
+def test_full_forces_a_full_load_even_with_a_cursor(monkeypatch):
+    fake_storage(monkeypatch, {}, cursor="2026-12-02T00:00:00")
+    conn = FakeConnector([make_doc("jira", "DBRE-1", "DBRE-1: a")])
+    report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion, full=True)
+    assert conn.calls == ["full"] and report.mode == "full"
+
+
+def test_the_cursor_does_not_move_when_storing_fails_halfway(monkeypatch):
+    import pytest
+    docs = [make_doc("jira", "DBRE-1", "DBRE-1: a"), make_doc("jira", "DBRE-2", "DBRE-2: b")]
+    fake_storage(monkeypatch, {})
+    calls = []
+
+    def flaky(doc, chunked, *a, **k):
+        calls.append(doc.doc_id)
+        if len(calls) == 2:
+            raise RuntimeError("database went away")
+        return len(chunked.chunks)
+    monkeypatch.setattr(ingestion, "store_document", flaky)
+    with pytest.raises(RuntimeError):
+        ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert ingestion._saved["writes"] == []   # the next run repeats the work and loses none

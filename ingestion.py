@@ -4,13 +4,15 @@ Postgres targets only (docker, aurora); Pinecone ingestion is not built yet.
 """
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, Literal
 
 from pydantic import BaseModel
 
 from chunking.strategies import ChunkConfig, chunk_document
 from config import IngestionConfig, StoreConfig
-from helper.ingestion_store import create_ingestion_tables, stored_hashes, store_document
+from helper.ingestion_store import (create_ingestion_tables, create_sync_state_table, read_cursor, stored_hashes,
+                                    store_document, write_cursor)
 from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
 from helper.llm import call_llm
 from sources.base import SourceConnector, SourceDocument, Tenant
@@ -27,6 +29,8 @@ class IngestionReport:
     ingested: int
     skipped: int
     chunks: int
+    mode: str = "full"          # "full" (no cursor yet, or forced) or "incremental"
+    cursor: str | None = None   # the saved cursor after this run
 
 
 def store_metadata(doc: SourceDocument) -> dict:
@@ -82,14 +86,24 @@ def is_excluded(doc: SourceDocument, cfg: IngestionConfig) -> bool:
 
 
 def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str,
-                  cfg: IngestionConfig, dimensions: int = 768) -> IngestionReport:
+                  cfg: IngestionConfig, dimensions: int = 768, full: bool = False) -> IngestionReport:
+    """Incremental when a cursor is saved (only what changed since, minus the overlap window), a full load otherwise or
+    when `full` is set. The cursor moves only after every changed document is stored, so a crash repeats work and loses none."""
     pg_table = to_pg_table_name(table, store.schema_name)
     sources_table = to_pg_table_name(store.sources_table, store.schema_name)
+    state_table = to_pg_table_name(store.sync_state_table, store.schema_name)
 
     create_ingestion_tables(pg_table, dimensions=dimensions, db_target=store.target)
     create_sources_table(sources_table, db_target=store.target)
+    create_sync_state_table(state_table, db_target=store.target)
 
-    fetched = connector.seed_full(tenant)
+    source = connector.source
+    cursor = None if full else read_cursor(state_table, tenant.tenant_id, source, connector.scope, db_target=store.target)
+    used_cursor = bool(cursor)
+    if cursor:
+        fetched = connector.sync_incremental(tenant, cursor, cfg.sync_overlap_minutes)
+    else:
+        fetched = connector.seed_full(tenant)
     docs = [doc for doc in fetched if not is_excluded(doc, cfg)]
     chunk_cfg = ChunkConfig(cfg.chunk_tokens, cfg.parent_tokens, cfg.ticket_tokens)
     known = stored_hashes(pg_table, db_target=store.target)
@@ -103,5 +117,12 @@ def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig
         chunk_count += store_document(doc, chunked, pg_table, dimensions=dimensions, db_target=store.target)
         store_source_rows([source_row(doc)], sources_table, db_target=store.target)
 
+    newest = max((doc.updated_at for doc in fetched), default=None)
+    if newest is not None:
+        newest_iso = newest.isoformat()
+        if not cursor or datetime.fromisoformat(newest_iso) > datetime.fromisoformat(cursor):   # the cursor never moves back
+            cursor = newest_iso
+            write_cursor(state_table, tenant.tenant_id, source, connector.scope, cursor, db_target=store.target)
+
     return IngestionReport(fetched=len(fetched), excluded=len(fetched) - len(docs), ingested=len(changed), skipped=len(docs) - len(changed),
-                           chunks=chunk_count)
+                           chunks=chunk_count, mode="incremental" if used_cursor else "full", cursor=cursor)

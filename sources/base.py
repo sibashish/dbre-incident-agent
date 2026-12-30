@@ -2,10 +2,18 @@
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Iterator, Literal, Protocol
 
 Cursor = str  # opaque to the pipeline: an ISO timestamp for Jira and Confluence, a page token for Drive
+
+
+def with_overlap(since: Cursor, minutes: int) -> Cursor:
+    """The cursor moved back by the overlap window, so a change that landed while the last run was fetching is fetched
+    again (the content hash skips what has not changed). A cursor without a timezone is read as UTC."""
+    moment = datetime.fromisoformat(since)
+    moment = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    return (moment - timedelta(minutes=minutes)).isoformat()
 
 
 @dataclass(frozen=True)
@@ -55,13 +63,15 @@ class SourceDocument:
 class SourceConnector(Protocol):
     """Connectors only fetch and classify; chunking, embedding, storing and cursors belong to run_ingestion()."""
 
+    scope: str  # the project or space this connector reads; with tenant and source it keys the cursor in sync_state
+
     def fetch(self, tenant: Tenant, since: Cursor | None) -> Iterator[SourceDocument]: ...
 
     def seed_full(self, tenant: Tenant) -> list[SourceDocument]:
         """Initial load: fetch(since=None)."""
         ...
 
-    def sync_incremental(self, tenant: Tenant, since: Cursor) -> list[SourceDocument]:
+    def sync_incremental(self, tenant: Tenant, since: Cursor, overlap_minutes: int = 15) -> list[SourceDocument]:
         """fetch(since=cursor minus the overlap window)."""
         ...
 
