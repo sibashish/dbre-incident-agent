@@ -5,73 +5,44 @@ as the CLI, so a thread started here can be reopened with `--resume <thread>` an
 
     uvicorn api:app --port 8000        # then open http://localhost:8000/docs
 
-Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /healthz.
+The POST endpoints answer at once (201 or 200), or with `?mode=async` queue the request (202 and a run id) for a worker
+(`python worker.py`); poll GET /runs/{run_id}. Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /healthz.
 LangSmith tracing needs no code here: LANGSMITH_TRACING=true, LANGSMITH_API_KEY and LANGSMITH_PROJECT in the environment.
 """
 import hmac
-import uuid
 from contextlib import asynccontextmanager
+from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
-from config import AppConfig, load_config
+from config import AppConfig
 from helper.checkpoint_helper import build_checkpointer
-from secret_resolver import env_secret
-from incident_agent_langgraph import (
-    build_incident_graph,
-    pending_question,
-    resume_incident,
-    run_command,
-    run_incident,
+from incident_runs import (
+    IncidentResponse,
+    MessageRequest,
+    MessageResponse,
+    RunAccepted,
+    RunError,
+    RunStatus,
+    SymptomRequest,
+    VersionRequest,
+    answer_version,
+    build_run_store,
+    default_config,
+    new_thread_id,
     saved_question,
+    saved_state,
+    send_message,
+    start_incident,
+    to_incident_response,
 )
+from incident_agent_langgraph import build_incident_graph
+from secret_resolver import env_secret
 from vectordb_rag_troubleshooting import verify_stores_ready, verify_target_available
 
-MAX_TEXT_CHARS = 4000
-
-
-class SymptomRequest(BaseModel):
-    symptom: str = Field(min_length=3, max_length=MAX_TEXT_CHARS)
-
-
-class MessageRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS, description="A follow-up question, or /sources, /more, /search <text>, /compare <ID>, /summary.")
-
-
-class VersionRequest(BaseModel):
-    version: str = Field(max_length=40, description='A version such as "8.0.36"; anything without a number means "I don\'t know".')
-
-
-class IncidentResponse(BaseModel):
-    thread_id: str
-    is_incident: bool = Field(description="False when the gate rejected the symptom as off-topic; there is nothing to follow up then.")
-    needs_version: bool = Field(False, description="True while the incident waits for the database version: answer with POST /incidents/{thread_id}/version. No references or guidance yet.")
-    version_question: str | None = None
-    rejection: str | None = None
-    references: str | None = Field(None, description="Section 1: internal playbook and tickets, verbatim, with staleness warnings.")
-    guidance: str | None = Field(None, description="Section 2: general model knowledge, not verified against internal sources.")
-
-
-class MessageResponse(BaseModel):
-    thread_id: str
-    reply: str
-
-
-def default_config() -> AppConfig:
-    """The service keeps incidents in Postgres so they survive a restart; Pinecone has no checkpointer, so it stays in memory."""
-    cfg = load_config()
-    if cfg.store.target == "pinecone" or cfg.conversation.checkpointer == "postgres":
-        return cfg
-    return load_config(overrides=["conversation.checkpointer=postgres"])
-
-
-def to_incident_response(thread_id: str, state: dict, pending: dict | None = None) -> IncidentResponse:
-    if pending:
-        return IncidentResponse(thread_id=thread_id, is_incident=True, needs_version=True, version_question=pending["question"])
-    if "rejection" in state:
-        return IncidentResponse(thread_id=thread_id, is_incident=False, rejection=state["rejection"])
-    return IncidentResponse(thread_id=thread_id, is_incident=True, references=state["references"], guidance=state["guidance"])
+Mode = Literal["sync", "async"]
+MODE = Query("sync", description="sync answers in the response; async queues the request and returns 202 with a run id (needs a worker).")
 
 
 def require_api_key(x_api_key: str | None = Header(None)) -> None:
@@ -80,8 +51,8 @@ def require_api_key(x_api_key: str | None = Header(None)) -> None:
         raise HTTPException(status_code=401, detail="Missing or wrong X-API-Key.")
 
 
-def create_app(cfg: AppConfig | None = None, graph=None) -> FastAPI:
-    """Tests pass cfg and a graph built on a MemorySaver; the service builds both at startup."""
+def create_app(cfg: AppConfig | None = None, graph=None, run_store=None) -> FastAPI:
+    """Tests pass cfg, a graph built on a MemorySaver and an InMemoryRunStore; the service builds all three at startup."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -92,51 +63,84 @@ def create_app(cfg: AppConfig | None = None, graph=None) -> FastAPI:
             app.state.graph = build_incident_graph(app.state.cfg, checkpointer=build_checkpointer(app.state.cfg))
         else:
             app.state.graph = graph
+        app.state.run_store = run_store
+        if run_store is None:
+            try:
+                app.state.run_store = build_run_store(app.state.cfg)
+            except ValueError:
+                pass   # no Postgres for the control database: ?mode=async answers 503
         yield
 
     app = FastAPI(title="DBRE incident assistant", lifespan=lifespan)
 
-    def saved_state(request: Request, thread_id: str) -> dict:
-        state = request.app.state.graph.get_state({"configurable": {"thread_id": thread_id}}).values
-        if not state:
-            raise HTTPException(status_code=404, detail=f"No saved incident named {thread_id}.")
-        return state
+    def failing(error: RunError) -> HTTPException:
+        return HTTPException(status_code=error.status, detail=error.detail)
+
+    def queue(request: Request, kind: str, thread_id: str, payload: dict) -> JSONResponse:
+        store = request.app.state.run_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="Queued runs need the control database: set control.target to docker or aurora.")
+        run_id = store.enqueue(kind, thread_id, payload)
+        accepted = RunAccepted(run_id=run_id, thread_id=thread_id, status="queued")
+        return JSONResponse(accepted.model_dump(), status_code=202, headers={"Location": f"/runs/{run_id}"})
+
+    def thread_must_exist(request: Request, thread_id: str) -> None:
+        try:
+            saved_state(request.app.state.graph, thread_id)
+        except RunError as error:
+            raise failing(error) from None
 
     # Plain `def` endpoints: FastAPI runs them in a thread pool, so the blocking graph calls do not stall the server.
     @app.get("/healthz")
     def healthz() -> dict:
         return {"status": "ok"}
 
-    @app.post("/incidents", response_model=IncidentResponse, status_code=201, dependencies=[Depends(require_api_key)])
-    def create_incident(body: SymptomRequest, request: Request) -> IncidentResponse:
-        thread_id = f"incident-{uuid.uuid4().hex[:8]}"
-        state = run_incident(body.symptom, request.app.state.cfg, graph=request.app.state.graph, thread_id=thread_id)
-        return to_incident_response(thread_id, state, pending_question(state))
+    @app.post("/incidents", response_model=IncidentResponse, status_code=201, responses={202: {"model": RunAccepted}},
+              dependencies=[Depends(require_api_key)])
+    def create_incident(body: SymptomRequest, request: Request, mode: Mode = MODE):
+        thread_id = new_thread_id()
+        if mode == "async":
+            return queue(request, "incident", thread_id, {"symptom": body.symptom})
+        return start_incident(body.symptom, request.app.state.cfg, request.app.state.graph, thread_id)
 
     @app.get("/incidents/{thread_id}", response_model=IncidentResponse, dependencies=[Depends(require_api_key)])
     def get_incident(thread_id: str, request: Request) -> IncidentResponse:
-        state = saved_state(request, thread_id)
+        try:
+            state = saved_state(request.app.state.graph, thread_id)
+        except RunError as error:
+            raise failing(error) from None
         return to_incident_response(thread_id, state, saved_question(request.app.state.graph, thread_id))
 
-    @app.post("/incidents/{thread_id}/version", response_model=IncidentResponse, dependencies=[Depends(require_api_key)])
-    def answer_version(thread_id: str, body: VersionRequest, request: Request) -> IncidentResponse:
-        saved_state(request, thread_id)
-        if not saved_question(request.app.state.graph, thread_id):
-            raise HTTPException(status_code=409, detail="This incident is not waiting for a version.")
-        state = resume_incident(request.app.state.graph, thread_id, body.version)
-        return to_incident_response(thread_id, state, pending_question(state))
+    @app.post("/incidents/{thread_id}/version", response_model=IncidentResponse, responses={202: {"model": RunAccepted}},
+              dependencies=[Depends(require_api_key)])
+    def post_version(thread_id: str, body: VersionRequest, request: Request, mode: Mode = MODE):
+        thread_must_exist(request, thread_id)
+        if mode == "async":
+            return queue(request, "version", thread_id, {"version": body.version})
+        try:
+            return answer_version(body.version, request.app.state.graph, thread_id)
+        except RunError as error:
+            raise failing(error) from None
 
-    @app.post("/incidents/{thread_id}/messages", response_model=MessageResponse, dependencies=[Depends(require_api_key)])
-    def send_message(thread_id: str, body: MessageRequest, request: Request) -> MessageResponse:
-        state = saved_state(request, thread_id)
-        if saved_question(request.app.state.graph, thread_id):
-            raise HTTPException(status_code=409, detail="This incident is waiting for the database version: answer with POST /incidents/{thread_id}/version first.")
-        if "rejection" in state:
-            raise HTTPException(status_code=409, detail="This symptom was rejected as off-topic, so there is no incident to follow up. Start a new one.")
-        action, output = run_command(request.app.state.graph, thread_id, request.app.state.cfg, body.text)
-        if action != "continue":
-            raise HTTPException(status_code=400, detail="/new and exit belong to the CLI; start a new incident with POST /incidents.")
-        return MessageResponse(thread_id=thread_id, reply=output or "")
+    @app.post("/incidents/{thread_id}/messages", response_model=MessageResponse, responses={202: {"model": RunAccepted}},
+              dependencies=[Depends(require_api_key)])
+    def post_message(thread_id: str, body: MessageRequest, request: Request, mode: Mode = MODE):
+        thread_must_exist(request, thread_id)
+        if mode == "async":
+            return queue(request, "message", thread_id, {"text": body.text})
+        try:
+            return send_message(body.text, request.app.state.cfg, request.app.state.graph, thread_id)
+        except RunError as error:
+            raise failing(error) from None
+
+    @app.get("/runs/{run_id}", response_model=RunStatus, dependencies=[Depends(require_api_key)])
+    def get_run(run_id: str, request: Request) -> RunStatus:
+        store = request.app.state.run_store
+        run = store.get(run_id) if store else None
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"No run named {run_id}.")
+        return RunStatus(run_id=run["run_id"], thread_id=run["thread_id"], kind=run["kind"], status=run["status"],
+                         result=run["result"], error=run["error"])
 
     return app
 

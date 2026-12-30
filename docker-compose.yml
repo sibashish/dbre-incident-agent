@@ -55,6 +55,28 @@ services:
       postgres-pgvector:
         condition: service_healthy
 
+  # The queue worker (worker.py): runs what the API queued with ?mode=async. Start one or more next to incident-api:
+  # `docker compose --profile app up -d --scale incident-worker=2 incident-worker`.
+  incident-worker:
+    build: .
+    image: sibashish/dbre-incident-agent:dev
+    profiles: ["app"]
+    entrypoint: ["python", "worker.py"]
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres-pgvector
+      DB_PORT: "5432"
+      EMBEDDING_CACHE: /app/.cache/embeddings.sqlite3
+    volumes:
+      - agent_cache:/app/.cache
+      - ~/.aws:/root/.aws:ro   # only the aurora target needs it (password from Secrets Manager)
+    networks:
+      - dbre_net
+    depends_on:
+      postgres-pgvector:
+        condition: service_healthy
+
   # The same image as a web service (api.py): `docker compose --profile app up -d incident-api`, then http://localhost:8000/docs.
   # Seed the store first (see incident-agent above). Set INCIDENT_API_KEY in .env to require an X-API-Key header.
   incident-api:

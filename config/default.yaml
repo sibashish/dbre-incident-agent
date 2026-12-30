@@ -19,6 +19,10 @@ control:                      # what the service itself keeps: incident checkpoi
   target: store               # store (the store's own database; docker or aurora) | docker | aurora. A Pinecone store needs docker or aurora here
   schema: knowledge           # Postgres schema for the control tables; never public. Changing it hides saved incidents and cursors
   sync_state_table: sync_state   # one row per tenant, source and project or space: the sync cursor
+  runs_table: runs            # the run queue: one row per request accepted with ?mode=async
+
+runs:                         # the queue worker (worker.py)
+  poll_seconds: 1.0           # an idle worker asks the queue for work this often
 
 llm:
   provider: gemini            # gemini | claude (embeddings always use Gemini)

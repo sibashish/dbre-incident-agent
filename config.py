@@ -35,6 +35,7 @@ class ControlConfig(_Section):
     target: Literal["store", "docker", "aurora"] = "store"
     schema_name: str = "knowledge"
     sync_state_table: str = "sync_state"        # one row per tenant, source and project or space: the sync cursor
+    runs_table: str = "runs"                    # the run queue: one row per accepted request
 
 
 def resolve_control_target(store: StoreConfig, control: ControlConfig) -> Literal["docker", "aurora"]:
@@ -134,9 +135,14 @@ class SecretsConfig(_Section):
     cache_ttl_seconds: int              # Vault and Secrets Manager values are kept in memory this long (secret_resolver.py)
 
 
+class RunsConfig(_Section):
+    poll_seconds: float = 1.0           # an idle worker asks the queue for work this often
+
+
 class AppConfig(_Section):
     store: StoreConfig
     control: ControlConfig = ControlConfig()
+    runs: RunsConfig = RunsConfig()
     llm: LlmConfig
     retrieval: RetrievalConfig
     reranker: RerankerConfig
