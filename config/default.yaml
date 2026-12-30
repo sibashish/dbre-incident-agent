@@ -14,7 +14,11 @@ store:
   tickets_table: kb_tickets   # [storage] Jira-style tickets (vectors)
   documents_table: kb_documents   # [storage] Confluence-style playbooks (vectors)
   sources_table: kb_sources   # [storage] one row per ticket or document (Postgres only)
-  sync_state_table: sync_state   # [storage] one row per tenant, source and project or space: the sync cursor (Postgres only)
+
+control:                      # what the service itself keeps: incident checkpoints, sync cursors and locks (later: runs). Always Postgres
+  target: store               # store (the store's own database; docker or aurora) | docker | aurora. A Pinecone store needs docker or aurora here
+  schema: knowledge           # Postgres schema for the control tables; never public. Changing it hides saved incidents and cursors
+  sync_state_table: sync_state   # one row per tenant, source and project or space: the sync cursor
 
 llm:
   provider: gemini            # gemini | claude (embeddings always use Gemini)

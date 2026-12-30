@@ -10,7 +10,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel
 
 from chunking.strategies import ChunkConfig, chunk_document
-from config import IngestionConfig, StoreConfig
+from config import ControlConfig, IngestionConfig, StoreConfig, resolve_control_target
 from helper.ingestion_store import (create_ingestion_tables, create_sync_state_table, read_cursor, stored_hashes,
                                     store_document, sync_lock, write_cursor, source_doc_ids, mark_sources, delete_document)
 from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
@@ -109,30 +109,34 @@ def reconcile_deleted(connector: SourceConnector, tenant: Tenant, store: StoreCo
 
 
 def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str,
-                  cfg: IngestionConfig, dimensions: int = 768, full: bool = False, reconcile: bool = False) -> IngestionReport:
+                  cfg: IngestionConfig, dimensions: int = 768, full: bool = False, reconcile: bool = False,
+                  control: ControlConfig | None = None) -> IngestionReport:
     """One run per tenant, source and project or space at a time: a second run that starts while the first is still going
-    (a scheduler that fires twice, a retry, a person) does nothing and reports mode "locked"."""
-    with sync_lock(f"sync:{tenant.tenant_id}:{connector.source}:{connector.scope}", db_target=store.target) as acquired:
+    (a scheduler that fires twice, a retry, a person) does nothing and reports mode "locked". The lock and the cursor live in
+    the control database (`control`, default: the store's own), so a Pinecone store works once control.target names Postgres."""
+    control = control or ControlConfig()
+    control_target = resolve_control_target(store, control)
+    with sync_lock(f"sync:{tenant.tenant_id}:{connector.source}:{connector.scope}", db_target=control_target) as acquired:
         if not acquired:
             return IngestionReport(fetched=0, excluded=0, ingested=0, skipped=0, chunks=0, mode="locked")
-        return _ingest(connector, tenant, store, table, cfg, dimensions, full, reconcile)
+        return _ingest(connector, tenant, store, table, cfg, dimensions, full, reconcile, control, control_target)
 
 
 def _ingest(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str, cfg: IngestionConfig,
-            dimensions: int, full: bool, reconcile: bool) -> IngestionReport:
+            dimensions: int, full: bool, reconcile: bool, control: ControlConfig, control_target: str) -> IngestionReport:
     """Incremental when a cursor is saved (only what changed since, minus the overlap window), a full load otherwise or
     when `full` is set. The cursor moves only after every changed document is stored, so a crash repeats work and loses none.
     Deletes are found by comparing ids with the source: on a full load and when `reconcile` is set (a nightly job)."""
     pg_table = to_pg_table_name(table, store.schema_name)
     sources_table = to_pg_table_name(store.sources_table, store.schema_name)
-    state_table = to_pg_table_name(store.sync_state_table, store.schema_name)
+    state_table = to_pg_table_name(control.sync_state_table, control.schema_name)
 
     create_ingestion_tables(pg_table, dimensions=dimensions, db_target=store.target)
     create_sources_table(sources_table, db_target=store.target)
-    create_sync_state_table(state_table, db_target=store.target)
+    create_sync_state_table(state_table, db_target=control_target)
 
     source = connector.source
-    cursor = None if full else read_cursor(state_table, tenant.tenant_id, source, connector.scope, db_target=store.target)
+    cursor = None if full else read_cursor(state_table, tenant.tenant_id, source, connector.scope, db_target=control_target)
     used_cursor = bool(cursor)
     if cursor:
         fetched = connector.sync_incremental(tenant, cursor, cfg.sync_overlap_minutes)
@@ -159,7 +163,7 @@ def _ingest(connector: SourceConnector, tenant: Tenant, store: StoreConfig, tabl
         newest_iso = newest.isoformat()
         if not cursor or datetime.fromisoformat(newest_iso) > datetime.fromisoformat(cursor):   # the cursor never moves back
             cursor = newest_iso
-            write_cursor(state_table, tenant.tenant_id, source, connector.scope, cursor, db_target=store.target)
+            write_cursor(state_table, tenant.tenant_id, source, connector.scope, cursor, db_target=control_target)
 
     deleted = 0
     if reconcile or not used_cursor:

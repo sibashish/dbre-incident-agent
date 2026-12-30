@@ -3,10 +3,10 @@ import argparse
 
 from dotenv import dotenv_values
 
-from config import load_config
+from config import load_config, resolve_control_target
 from ingestion import run_ingestion
 from secret_resolver import env_secret
-from helper.ingestion_store import reset_source
+from helper.ingestion_store import reset_cursors, reset_source
 from sources.base import Tenant
 from sources.confluence import ConfluenceConnector
 from sources.jira import JiraConnector
@@ -37,10 +37,11 @@ def main() -> None:
 
     if args.reset:
         reset_source(to_pg_table_name(table, store.schema_name), to_pg_table_name(store.sources_table, store.schema_name),
-                     args.source, db_target=store.target,
-                     sync_state_table=to_pg_table_name(store.sync_state_table, store.schema_name))
+                     args.source, db_target=store.target)
+        reset_cursors(to_pg_table_name(cfg.control.sync_state_table, cfg.control.schema_name), args.source,
+                      db_target=resolve_control_target(store, cfg.control))
         print(f"Dropped {store.schema_name}.{table} (with parents and sentences) and the {args.source} rows of {store.sources_table}")
-    report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion, full=args.full, reconcile=args.reconcile)
+    report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion, full=args.full, reconcile=args.reconcile, control=cfg.control)
     if report.mode == "locked":
         print(f"{args.source} -> {table}: another sync of this source is running; nothing done")
         return

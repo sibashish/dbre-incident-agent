@@ -208,9 +208,8 @@ def mark_sources(sources_table: str, doc_ids: list[str], lifecycle: str, db_targ
         conn.commit()
 
 
-def reset_source(table_name: str, sources_table: str, source_system: str, db_target: DbTarget | None = None,
-                 sync_state_table: str | None = None) -> None:
-    """Drops the table with its parents and sentences, removes that source's rows from kb_sources and its sync cursors."""
+def reset_source(table_name: str, sources_table: str, source_system: str, db_target: DbTarget | None = None) -> None:
+    """Drops the table with its parents and sentences and removes that source's rows from kb_sources."""
     with build_pg_connection(register_vec=False, db_target=db_target) as conn:
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
@@ -218,10 +217,16 @@ def reset_source(table_name: str, sources_table: str, source_system: str, db_tar
             cur.execute("SELECT to_regclass(%s);", (sources_table,))
             if cur.fetchone()[0] is not None:
                 cur.execute(f"DELETE FROM {sources_table} WHERE source_system = %s;", (source_system,))
-            if sync_state_table:
-                cur.execute("SELECT to_regclass(%s);", (sync_state_table,))
-                if cur.fetchone()[0] is not None:
-                    cur.execute(f"DELETE FROM {sync_state_table} WHERE source = %s;", (source_system,))
+        conn.commit()
+
+
+def reset_cursors(sync_state_table: str, source_system: str, db_target: DbTarget | None = None) -> None:
+    """Removes that source's sync cursors (the control database), so the next sync is a full load."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s);", (sync_state_table,))
+            if cur.fetchone()[0] is not None:
+                cur.execute(f"DELETE FROM {sync_state_table} WHERE source = %s;", (source_system,))
         conn.commit()
 
 

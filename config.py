@@ -27,7 +27,24 @@ class StoreConfig(_Section):
     tickets_table: str
     documents_table: str
     sources_table: str
-    sync_state_table: str
+
+
+class ControlConfig(_Section):
+    """The control database: what the service itself keeps (incident checkpoints, sync cursors and locks, later runs).
+    It is always Postgres, whatever holds the vectors. "store" means the store's own database (docker or aurora)."""
+    target: Literal["store", "docker", "aurora"] = "store"
+    schema_name: str = "knowledge"
+    sync_state_table: str = "sync_state"        # one row per tenant, source and project or space: the sync cursor
+
+
+def resolve_control_target(store: StoreConfig, control: ControlConfig) -> Literal["docker", "aurora"]:
+    """The Postgres target for the control database. With a Pinecone store it must be named: control.target=docker|aurora."""
+    if control.target != "store":
+        return control.target
+    if store.target == "pinecone":
+        raise ValueError("The store is Pinecone, which cannot hold checkpoints, cursors or locks: set control.target to docker or aurora "
+                         "(--set control.target=docker, or CONTROL_TARGET=docker).")
+    return store.target
 
 
 class LlmConfig(_Section):
@@ -119,6 +136,7 @@ class SecretsConfig(_Section):
 
 class AppConfig(_Section):
     store: StoreConfig
+    control: ControlConfig = ControlConfig()
     llm: LlmConfig
     retrieval: RetrievalConfig
     reranker: RerankerConfig
@@ -135,6 +153,7 @@ class AppConfig(_Section):
 ENV_OVERRIDES = {
     "DB_TARGET": "store.target",
     "DB_SCHEMA": "store.schema",
+    "CONTROL_TARGET": "control.target",                     # store | docker | aurora
     "LLM_PROVIDER": "llm.provider",
     "ENGINE_FILTER": "retrieval.engine_filter.enabled",     # on | off
     "RERANKER": "reranker.enabled",                         # bge | off
@@ -160,6 +179,8 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, overrides: list[str] | N
         dotted, _, raw = item.partition("=")
         _set_dotted(data, dotted.strip(), yaml.safe_load(raw))
     data["store"]["schema_name"] = data["store"].pop("schema")   # "schema" is a reserved name on Pydantic models
+    if "schema" in data.get("control", {}):
+        data["control"]["schema_name"] = data["control"].pop("schema")
     cfg = AppConfig.model_validate(data)
     secret_resolver.configure(cfg.secrets.cache_ttl_seconds)
     return cfg
