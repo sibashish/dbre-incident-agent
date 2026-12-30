@@ -40,6 +40,9 @@ def main() -> None:
                      sync_state_table=to_pg_table_name(store.sync_state_table, store.schema_name))
         print(f"Dropped {store.schema_name}.{table} (with parents and sentences) and the {args.source} rows of {store.sources_table}")
     report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion, full=args.full, reconcile=args.reconcile)
+    if report.mode == "locked":
+        print(f"{args.source} -> {table}: another sync of this source is running; nothing done")
+        return
     print(f"{args.source} -> {table} ({store.target}, {report.mode} load, cursor {report.cursor}): fetched {report.fetched}, excluded {report.excluded}, ingested {report.ingested}, "
           f"skipped {report.skipped} unchanged, {report.chunks} chunks embedded, "
           f"{report.obsolete} obsolete, {report.deleted} deleted")

@@ -1,4 +1,5 @@
 """run_ingestion with a fake connector and the storage calls faked: skipping unchanged documents, metadata keys."""
+from contextlib import contextmanager
 from datetime import datetime
 
 import ingestion
@@ -38,7 +39,13 @@ class FakeConnector:
 
 def fake_storage(monkeypatch, known, cursor=None):
     stored, sources = [], []
-    saved = {"cursor": cursor, "writes": [], "stored": set(), "deleted": [], "marked": []}
+    saved = {"cursor": cursor, "writes": [], "stored": set(), "deleted": [], "marked": [], "lock": True, "lock_keys": []}
+
+    @contextmanager
+    def fake_lock(key, db_target=None):
+        saved["lock_keys"].append(key)
+        yield saved["lock"]
+    monkeypatch.setattr(ingestion, "sync_lock", fake_lock)
     monkeypatch.setattr(ingestion, "source_doc_ids", lambda *a, **k: set(saved["stored"]))
     monkeypatch.setattr(ingestion, "delete_document", lambda doc_id, *a, **k: saved["deleted"].append(doc_id))
     monkeypatch.setattr(ingestion, "mark_sources", lambda table, ids, lifecycle, **k: saved["marked"].append((sorted(ids), lifecycle)))
@@ -215,3 +222,20 @@ def test_the_delete_check_stops_instead_of_removing_most_of_the_store(monkeypatc
     ingestion._saved["stored"] = {"acme:jira:DBRE-5"}   # the source listed nothing at all
     with pytest.raises(RuntimeError, match="Delete check stopped"):
         ingestion.run_ingestion(FakeConnector([]), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+
+
+def test_a_second_run_while_the_first_holds_the_lock_does_nothing(monkeypatch):
+    stored, _ = fake_storage(monkeypatch, {})
+    ingestion._saved["lock"] = False
+    conn = FakeConnector([make_doc("jira", "DBRE-1", "DBRE-1: a")])
+    report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert report.mode == "locked" and report.ingested == 0 and conn.calls == [] and stored == []
+    assert ingestion._saved["writes"] == [] and ingestion._saved["lock_keys"] == ["sync:acme:jira:DBRE"]
+
+
+def test_the_lock_is_per_tenant_source_and_project(monkeypatch):
+    fake_storage(monkeypatch, {})
+    ingestion.run_ingestion(FakeConnector([]), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    conn = FakeConnector([], source="confluence")
+    ingestion.run_ingestion(conn, Tenant("globex", "y"), STORE, STORE.documents_table, CFG.ingestion)
+    assert ingestion._saved["lock_keys"] == ["sync:acme:jira:DBRE", "sync:globex:confluence:DBRE"]

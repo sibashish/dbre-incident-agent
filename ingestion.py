@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from chunking.strategies import ChunkConfig, chunk_document
 from config import IngestionConfig, StoreConfig
 from helper.ingestion_store import (create_ingestion_tables, create_sync_state_table, read_cursor, stored_hashes,
-                                    store_document, write_cursor, source_doc_ids, mark_sources, delete_document)
+                                    store_document, sync_lock, write_cursor, source_doc_ids, mark_sources, delete_document)
 from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
 from helper.llm import call_llm
 from sources.base import SourceConnector, SourceDocument, Tenant
@@ -31,7 +31,7 @@ class IngestionReport:
     chunks: int
     obsolete: int = 0           # records stored this run with the obsolete label
     deleted: int = 0            # records removed because they no longer exist at the source
-    mode: str = "full"          # "full" (no cursor yet, or forced) or "incremental"
+    mode: str = "full"          # "full" (no cursor yet, or forced), "incremental", or "locked" (another run held the lock, nothing done)
     cursor: str | None = None   # the saved cursor after this run
 
 
@@ -110,6 +110,16 @@ def reconcile_deleted(connector: SourceConnector, tenant: Tenant, store: StoreCo
 
 def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str,
                   cfg: IngestionConfig, dimensions: int = 768, full: bool = False, reconcile: bool = False) -> IngestionReport:
+    """One run per tenant, source and project or space at a time: a second run that starts while the first is still going
+    (a scheduler that fires twice, a retry, a person) does nothing and reports mode "locked"."""
+    with sync_lock(f"sync:{tenant.tenant_id}:{connector.source}:{connector.scope}", db_target=store.target) as acquired:
+        if not acquired:
+            return IngestionReport(fetched=0, excluded=0, ingested=0, skipped=0, chunks=0, mode="locked")
+        return _ingest(connector, tenant, store, table, cfg, dimensions, full, reconcile)
+
+
+def _ingest(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str, cfg: IngestionConfig,
+            dimensions: int, full: bool, reconcile: bool) -> IngestionReport:
     """Incremental when a cursor is saved (only what changed since, minus the overlap window), a full load otherwise or
     when `full` is set. The cursor moves only after every changed document is stored, so a crash repeats work and loses none.
     Deletes are found by comparing ids with the source: on a full load and when `reconcile` is set (a nightly job)."""

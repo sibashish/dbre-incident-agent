@@ -7,6 +7,7 @@ typed columns for tenant, document, chunk, level and lifecycle. What the query-t
 import hashlib
 import logging
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 
 from psycopg.types.json import Jsonb
@@ -119,6 +120,26 @@ def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: st
     logger.info(f"Stored {doc.doc_id}: {len(searchable)} chunks, {len(parents)} parents, "
                 f"{len(chunked.sentences)} sentences in '{table_name}'.")
     return len(searchable)
+
+
+@contextmanager
+def sync_lock(key: str, db_target: DbTarget | None = None):
+    """One sync per key at a time. Yields True when this run holds the lock, False when another run does (the caller
+    does nothing). A Postgres session advisory lock lives on its own connection for the whole run and is released by the
+    database if the process dies, so a crash never leaves a stuck lock. Needs a direct connection, not a transaction-pooling
+    proxy (PgBouncer in transaction mode): the pool would hand the lock to another session."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(hashtext(%s));", (key,))
+            acquired = cur.fetchone()[0]
+        conn.commit()   # no open transaction while the long run goes on
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(hashtext(%s));", (key,))
+                conn.commit()
 
 
 def create_sync_state_table(table_name: str, db_target: DbTarget | None = None) -> None:
