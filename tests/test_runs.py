@@ -175,3 +175,33 @@ def test_postgres_store_keeps_a_thread_to_one_run_at_a_time(pg_store):
     assert pg_store.claim("w2") is None
     pg_store.finish(first, "done", result={})
     assert pg_store.claim("w2")["run_id"] == second
+
+
+@needs_db
+def test_postgres_store_cancel_heartbeat_release_and_watchdog(pg_store):
+    queued = pg_store.enqueue("incident", "t1", {})
+    assert pg_store.request_cancel(queued) == "cancelled" and pg_store.claim("w1") is None
+
+    running = pg_store.enqueue("incident", "t2", {})
+    pg_store.claim("w1")
+    assert pg_store.heartbeat(running, "w1") == {"cancel_requested": False}
+    assert pg_store.heartbeat(running, "w2") is None
+    assert pg_store.request_cancel(running) == "running" and pg_store.heartbeat(running, "w1") == {"cancel_requested": True}
+    assert pg_store.mark_cancelled(running, "w1") and pg_store.get(running)["status"] == "cancelled"
+
+    handed_back = pg_store.enqueue("incident", "t3", {})
+    pg_store.claim("w1")
+    assert pg_store.release(handed_back, "w1") and pg_store.get(handed_back)["attempts"] == 0
+    assert pg_store.claim("w2")["run_id"] == handed_back
+    assert pg_store.finish(handed_back, "done", result={}, worker_id="w1") is False    # w1 no longer owns it
+    assert pg_store.finish(handed_back, "done", result={}, worker_id="w2") is True
+
+    lost, hopeless = pg_store.enqueue("incident", "t4", {}), pg_store.enqueue("incident", "t5", {})
+    pg_store.claim("w1"), pg_store.claim("w1")
+    with pg_store._connect() as conn:
+        conn.execute(f"UPDATE {pg_store.table} SET heartbeat_at = now() - interval '5 minutes', attempts = CASE WHEN run_id = %s THEN 3 ELSE attempts END "
+                     f"WHERE run_id IN (%s, %s)", (hopeless, lost, hopeless))
+        conn.commit()
+    assert pg_store.requeue_stale(60, 3) == {"requeued": [lost], "failed": [hopeless]}
+    assert pg_store.get(lost)["status"] == "queued" and pg_store.get(hopeless)["status"] == "failed"
+    assert pg_store.requeue_stale(60, 3) == {"requeued": [], "failed": []}

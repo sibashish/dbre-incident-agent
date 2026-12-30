@@ -6,7 +6,7 @@ as the CLI, so a thread started here can be reopened with `--resume <thread>` an
     uvicorn api:app --port 8000        # then open http://localhost:8000/docs
 
 The POST endpoints answer at once (201 or 200), or with `?mode=async` queue the request (202 and a run id) for a worker
-(`python worker.py`); poll GET /runs/{run_id}. Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /healthz.
+(`python worker.py`); poll GET /runs/{run_id}, cancel with POST /runs/{run_id}/cancel. Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /healthz.
 LangSmith tracing needs no code here: LANGSMITH_TRACING=true, LANGSMITH_API_KEY and LANGSMITH_PROJECT in the environment.
 """
 import hmac
@@ -141,6 +141,18 @@ def create_app(cfg: AppConfig | None = None, graph=None, run_store=None) -> Fast
             raise HTTPException(status_code=404, detail=f"No run named {run_id}.")
         return RunStatus(run_id=run["run_id"], thread_id=run["thread_id"], kind=run["kind"], status=run["status"],
                          result=run["result"], error=run["error"])
+
+    @app.post("/runs/{run_id}/cancel", response_model=RunStatus, dependencies=[Depends(require_api_key)])
+    def cancel_run(run_id: str, request: Request) -> RunStatus:
+        """A queued run is cancelled at once. A running one is asked to stop at the next step of the graph, so the status may
+        still read `running` for a moment; poll GET /runs/{run_id}. A run that already finished cannot be cancelled."""
+        store = request.app.state.run_store
+        status = store.request_cancel(run_id) if store else None
+        if status is None:
+            raise HTTPException(status_code=404, detail=f"No run named {run_id}.")
+        if status in ("done", "failed"):
+            raise HTTPException(status_code=409, detail=f"The run already finished ({status}).")
+        return get_run(run_id, request)
 
     return app
 

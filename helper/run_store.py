@@ -7,7 +7,7 @@ has the same methods for tests and a single-process demo.
 import itertools
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -82,16 +82,75 @@ class PostgresRunStore:
             conn.commit()
             return row
 
-    def finish(self, run_id: str, status: str, result: dict | None = None, error: dict | None = None) -> bool:
-        """done or failed, only while the run is still running (a run cancelled meanwhile stays cancelled)."""
+    def finish(self, run_id: str, status: str, result: dict | None = None, error: dict | None = None,
+               worker_id: str | None = None) -> bool:
+        """done or failed, only while the run is still running and, when `worker_id` is given, still this worker's: a slow
+        worker whose run was re-queued and taken by another cannot overwrite that run."""
         assert status in ("done", "failed")
         with self._connect() as conn:
             cur = conn.execute(
                 f"UPDATE {self.table} SET status = %s, result = %s, error = %s, finished_at = now(), heartbeat_at = now() "
-                f"WHERE run_id = %s AND status = 'running';",
-                (status, Jsonb(result) if result is not None else None, Jsonb(error) if error is not None else None, run_id))
+                f"WHERE run_id = %s AND status = 'running' AND (%s::text IS NULL OR worker_id = %s);",
+                (status, Jsonb(result) if result is not None else None, Jsonb(error) if error is not None else None,
+                 run_id, worker_id, worker_id))
             conn.commit()
             return cur.rowcount == 1
+
+    def heartbeat(self, run_id: str, worker_id: str) -> dict | None:
+        """Says the worker is alive. Returns {"cancel_requested": bool}, or None when the run is no longer running under this worker."""
+        with self._connect() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(f"UPDATE {self.table} SET heartbeat_at = now() WHERE run_id = %s AND status = 'running' AND worker_id = %s "
+                            f"RETURNING cancel_requested;", (run_id, worker_id))
+                row = cur.fetchone()
+            conn.commit()
+            return row
+
+    def request_cancel(self, run_id: str) -> str | None:
+        """A queued run is cancelled at once; a running one gets its cancel flag set and stops at the next step boundary.
+        Returns the status afterwards, or None for an unknown run. A finished run is left as it is."""
+        with self._connect() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(f"UPDATE {self.table} SET status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END, "
+                            f"cancel_requested = cancel_requested OR status IN ('queued', 'running'), "
+                            f"finished_at = CASE WHEN status = 'queued' THEN now() ELSE finished_at END "
+                            f"WHERE run_id = %s RETURNING status;", (run_id,))
+                row = cur.fetchone()
+            conn.commit()
+            return row["status"] if row else None
+
+    def mark_cancelled(self, run_id: str, worker_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE {self.table} SET status = 'cancelled', finished_at = now() "
+                               f"WHERE run_id = %s AND status = 'running' AND worker_id = %s;", (run_id, worker_id))
+            conn.commit()
+            return cur.rowcount == 1
+
+    def release(self, run_id: str, worker_id: str) -> bool:
+        """A worker that is shutting down hands its half-done run back to the queue (without using up an attempt); another worker continues it from the checkpoint."""
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE {self.table} SET status = 'queued', worker_id = NULL, attempts = GREATEST(attempts - 1, 0) "
+                               f"WHERE run_id = %s AND status = 'running' AND worker_id = %s;", (run_id, worker_id))
+            conn.commit()
+            return cur.rowcount == 1
+
+    def requeue_stale(self, stale_after_seconds: float, max_attempts: int) -> dict[str, list[str]]:
+        """The watchdog: running runs with no heartbeat for `stale_after_seconds` lost their worker. They go back to the queue,
+        unless they were already started `max_attempts` times, then they fail (a run that kills its worker every time)."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT pg_advisory_xact_lock(hashtext(%s));", (f"claim:{self.table}",))
+                lost = f"status = 'running' AND heartbeat_at < now() - make_interval(secs => %s)"
+                cur.execute(f"UPDATE {self.table} SET status = 'failed', finished_at = now(), "
+                            f"error = %s WHERE {lost} AND attempts >= %s RETURNING run_id;",
+                            (Jsonb({"status": 500, "detail": f"The run lost its worker {max_attempts} times; giving up."}),
+                             stale_after_seconds, max_attempts))
+                failed = [r[0] for r in cur.fetchall()]
+                cur.execute(f"UPDATE {self.table} SET status = 'queued', worker_id = NULL WHERE {lost} RETURNING run_id;",
+                            (stale_after_seconds,))
+                requeued = [r[0] for r in cur.fetchall()]
+            conn.commit()
+            return {"requeued": requeued, "failed": failed}
 
     def get(self, run_id: str) -> dict | None:
         with self._connect() as conn:
@@ -130,13 +189,64 @@ class InMemoryRunStore:
             row.update(status="running", worker_id=worker_id, started_at=_now(), heartbeat_at=_now(), attempts=row["attempts"] + 1)
             return dict(row)
 
-    def finish(self, run_id: str, status: str, result: dict | None = None, error: dict | None = None) -> bool:
+    def finish(self, run_id: str, status: str, result: dict | None = None, error: dict | None = None,
+               worker_id: str | None = None) -> bool:
         with self._lock:
             row = self.rows[run_id]
-            if row["status"] != "running":
+            if row["status"] != "running" or (worker_id is not None and row["worker_id"] != worker_id):
                 return False
             row.update(status=status, result=result, error=error, finished_at=_now(), heartbeat_at=_now())
             return True
+
+    def heartbeat(self, run_id: str, worker_id: str) -> dict | None:
+        with self._lock:
+            row = self.rows.get(run_id)
+            if not row or row["status"] != "running" or row["worker_id"] != worker_id:
+                return None
+            row["heartbeat_at"] = _now()
+            return {"cancel_requested": row["cancel_requested"]}
+
+    def request_cancel(self, run_id: str) -> str | None:
+        with self._lock:
+            row = self.rows.get(run_id)
+            if row is None:
+                return None
+            if row["status"] == "queued":
+                row.update(status="cancelled", cancel_requested=True, finished_at=_now())
+            elif row["status"] == "running":
+                row["cancel_requested"] = True
+            return row["status"]
+
+    def mark_cancelled(self, run_id: str, worker_id: str) -> bool:
+        with self._lock:
+            row = self.rows[run_id]
+            if row["status"] != "running" or row["worker_id"] != worker_id:
+                return False
+            row.update(status="cancelled", finished_at=_now())
+            return True
+
+    def release(self, run_id: str, worker_id: str) -> bool:
+        with self._lock:
+            row = self.rows[run_id]
+            if row["status"] != "running" or row["worker_id"] != worker_id:
+                return False
+            row.update(status="queued", worker_id=None, attempts=max(row["attempts"] - 1, 0))   # a deploy does not use up attempts
+            return True
+
+    def requeue_stale(self, stale_after_seconds: float, max_attempts: int) -> dict[str, list[str]]:
+        cutoff = _now() - timedelta(seconds=stale_after_seconds)
+        out = {"requeued": [], "failed": []}
+        with self._lock:
+            for row in self.rows.values():
+                if row["status"] == "running" and row["heartbeat_at"] < cutoff:
+                    if row["attempts"] >= max_attempts:
+                        row.update(status="failed", finished_at=_now(),
+                                   error={"status": 500, "detail": f"The run lost its worker {max_attempts} times; giving up."})
+                        out["failed"].append(row["run_id"])
+                    else:
+                        row.update(status="queued", worker_id=None)
+                        out["requeued"].append(row["run_id"])
+        return out
 
     def get(self, run_id: str) -> dict | None:
         with self._lock:

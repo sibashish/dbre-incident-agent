@@ -23,6 +23,10 @@ control:                      # what the service itself keeps: incident checkpoi
 
 runs:                         # the queue worker (worker.py)
   poll_seconds: 1.0           # an idle worker asks the queue for work this often
+  heartbeat_seconds: 10       # a worker reports it is alive, and sees a cancel request, this often while it runs
+  stale_after_seconds: 60     # a running run with no heartbeat for this long is taken as lost and re-queued (keep it well above heartbeat_seconds)
+  max_attempts: 3             # a run started this many times that still did not finish is failed instead of re-queued
+  watchdog_seconds: 30        # every worker looks for lost runs this often
 
 llm:
   provider: gemini            # gemini | claude (embeddings always use Gemini)

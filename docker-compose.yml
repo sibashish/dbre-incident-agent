@@ -62,6 +62,7 @@ services:
     image: sibashish/dbre-incident-agent:dev
     profiles: ["app"]
     entrypoint: ["python", "worker.py"]
+    stop_grace_period: 90s   # SIGTERM: the worker finishes the graph step in hand (one LLM call), hands the run back and exits
     env_file:
       - .env
     environment:

@@ -8,6 +8,7 @@ keeps the incident (references, messages, summary) between runs. The ReAct versi
     python incident_agent_langgraph.py "MySQL replica lag keeps growing"
     python incident_agent_langgraph.py --draw
 """
+import contextvars
 import logging
 import uuid
 from typing import Annotated, Literal, TypedDict
@@ -18,6 +19,7 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import InjectedState, ToolNode
+from langgraph.runtime import RunControl
 from langgraph.types import Command, Send, interrupt
 
 from config import AppConfig, load_config
@@ -507,10 +509,35 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     return graph.compile(checkpointer=checkpointer)
 
 
+# The worker sets one RunControl per run here; asking it to drain stops the graph at the next step boundary with the
+# checkpoint saved (cancel, or a SIGTERM during a deploy). Unset (CLI, evals, synchronous API): the run goes to the end.
+run_control: contextvars.ContextVar[RunControl | None] = contextvars.ContextVar("run_control", default=None)
+run_label: contextvars.ContextVar[str | None] = contextvars.ContextVar("run_label", default=None)   # the run id; stamped on its checkpoints
+
+
+def invoke_graph(graph, graph_input, thread_id: str):
+    """graph.invoke on the thread, stoppable between steps by the current run_control (raises GraphDrained). The run's id
+    goes into the checkpoint metadata, so a later attempt can tell which run left steps pending."""
+    config = {"configurable": {"thread_id": thread_id}, "metadata": {"run_id": run_label.get()}}
+    return graph.invoke(graph_input, config=config, control=run_control.get())
+
+
+def has_pending_steps(graph, thread_id: str, run_id: str) -> bool:
+    """True when this run was stopped part-way (drained, or its worker died) and can continue from its checkpoint. Steps
+    left by another run (a cancelled one) are not continued, and a thread waiting for the version answer needs the answer."""
+    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    return bool(snapshot.next) and not snapshot.interrupts and snapshot.metadata.get("run_id") == run_id
+
+
+def continue_incident(graph, thread_id: str) -> IncidentState:
+    """Carries on a stopped run from its last checkpoint; nothing already done is run again."""
+    return invoke_graph(graph, None, thread_id)
+
+
 def run_incident(symptom: str, cfg: AppConfig, graph=None, thread_id: str = "incident-1") -> IncidentState:
     """One incident through the graph (Sections 1 and 2). Pass a graph built with a checkpointer to ask follow-ups later."""
     graph = graph or build_incident_graph(cfg)
-    return graph.invoke({"symptom": symptom}, config={"configurable": {"thread_id": thread_id}})
+    return invoke_graph(graph, {"symptom": symptom}, thread_id)
 
 
 def pending_question(state: dict) -> dict | None:
@@ -527,12 +554,12 @@ def saved_question(graph, thread_id: str) -> dict | None:
 
 def resume_incident(graph, thread_id: str, version: str | None) -> IncidentState:
     """Answer the version question ("8.0.36", or anything without a number for "I don't know") and run on to Section 2."""
-    return graph.invoke(Command(resume=version or ""), config={"configurable": {"thread_id": thread_id}})
+    return invoke_graph(graph, Command(resume=version or ""), thread_id)
 
 
 def run_followup(graph, question: str, thread_id: str = "incident-1") -> str:
     """One follow-up question on an open incident; the checkpointer supplies the incident and its conversation."""
-    result = graph.invoke({"question": question}, config={"configurable": {"thread_id": thread_id}})
+    result = invoke_graph(graph, {"question": question}, thread_id)
     return result["reply"]
 
 

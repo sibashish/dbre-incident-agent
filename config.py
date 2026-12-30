@@ -137,6 +137,10 @@ class SecretsConfig(_Section):
 
 class RunsConfig(_Section):
     poll_seconds: float = 1.0           # an idle worker asks the queue for work this often
+    heartbeat_seconds: float = 10.0     # a worker reports it is alive, and sees a cancel request, this often while it runs
+    stale_after_seconds: float = 60.0   # a running run with no heartbeat for this long is taken as lost and re-queued
+    max_attempts: int = 3               # a run that was started this many times and still did not finish is failed, not re-queued
+    watchdog_seconds: float = 30.0      # every worker looks for lost runs this often
 
 
 class AppConfig(_Section):

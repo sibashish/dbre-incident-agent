@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field
 
 from config import AppConfig, load_config, resolve_control_target
 from helper.run_store import PostgresRunStore
-from incident_agent_langgraph import pending_question, resume_incident, run_command, run_incident, saved_question
+from incident_agent_langgraph import (continue_incident, has_pending_steps, pending_question, resume_incident, run_command,
+                                      run_incident, saved_question)
 from vectordb_rag_troubleshooting import to_pg_table_name
 
 MAX_TEXT_CHARS = 4000
@@ -42,7 +43,7 @@ class MessageResponse(BaseModel):
 class RunAccepted(BaseModel):
     run_id: str
     thread_id: str
-    status: str = Field(description="queued. Poll GET /runs/{run_id} until it is done or failed.")
+    status: str = Field(description="queued. Poll GET /runs/{run_id} until it is done, failed or cancelled.")
 
 
 class RunStatus(BaseModel):
@@ -128,6 +129,12 @@ def send_message(text: str, cfg: AppConfig, graph, thread_id: str) -> MessageRes
 def execute_run(run: dict, cfg: AppConfig, graph) -> dict:
     """Runs one claimed run (the row of the run store) and returns the response body as a plain dict. Raises RunError."""
     kind, thread_id, payload = run["kind"], run["thread_id"], run["payload"]
+    if kind in ("incident", "version", "message") and has_pending_steps(graph, thread_id, run["run_id"]):
+        # an earlier attempt stopped part-way (its worker died or shut down): carry on from the checkpoint, don't start over
+        state = continue_incident(graph, thread_id)
+        if kind == "message":
+            return MessageResponse(thread_id=thread_id, reply=state.get("reply") or "").model_dump()
+        return to_incident_response(thread_id, state, pending_question(state)).model_dump()
     if kind == "incident":
         response = start_incident(payload["symptom"], cfg, graph, thread_id)
     elif kind == "version":
