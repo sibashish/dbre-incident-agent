@@ -829,6 +829,17 @@ The pod authenticates to Vault with its Kubernetes service account, so it carrie
 
 ---
 
+### 12.2 Code execution and sandboxes (decided 2026-12-29)
+
+**No code sandbox is needed today, and none is planned.** The agent runs a fixed set of read-only tools (retrieval, the ticket and document checks, and later the diagnostics MCP server of 12.1, which rejects anything but reads). It never runs code the model wrote, so the risk a code sandbox contains does not exist in this design. LangSmith Sandboxes (managed microVMs for running agent-generated or untrusted code) are therefore not used.
+
+Two other things called "sandbox" are unrelated: the demo or trial tenant with invented data (the private design, W7b.1) and the fault-injection test harness (`agentic-testing-and-enterprise-access-plan.md`).
+
+**Trigger to revisit:** a tool that must execute generated code, for example `terraform plan` for the Terraform guardian, or a Python analysis of exported metrics. Then:
+- **Customer data inside their network (default):** run it as our own container where the data is (12.1): a Kubernetes Job or pod, no outbound network beyond what the tool needs, read-only filesystem, a scoped read-only role and no other credentials, CPU and time limits, and gVisor or Kata for stronger isolation. Nothing leaves the customer's network.
+- **Demo and sandbox tenant only (invented data):** a hosted code sandbox (LangSmith Sandboxes, E2B, Modal) is acceptable, because no customer data is involved.
+- A hosted sandbox is not used with customer data: the code and its inputs would run on a third party's infrastructure.
+
 ## 12a. Web interface (lightweight)
 
 A small browser front end on the same flow as the CLI, so a reviewer can try it without a terminal.
