@@ -7,6 +7,8 @@ import anthropic
 from langsmith import traceable
 from pydantic import BaseModel
 
+from secret_resolver import env_secret
+
 # Importing gemini_helper loads .env and attaches the shared telemetry log file handler
 from helper.gemini_helper import DEFAULT_SYSTEM_ROLE
 
@@ -35,7 +37,7 @@ def _get_client() -> anthropic.Anthropic:
     # 30s timeout (thinking adds latency vs Gemini's 15s); one SDK retry, then our model fallback takes over.
     global _client
     if _client is None:
-        _client = anthropic.Anthropic(timeout=30.0, max_retries=1)
+        _client = anthropic.Anthropic(api_key=env_secret("ANTHROPIC_API_KEY"), timeout=30.0, max_retries=1)
     return _client
 
 

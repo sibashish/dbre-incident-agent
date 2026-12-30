@@ -12,6 +12,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+import secret_resolver
+
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "default.yaml"
 
 
@@ -111,6 +113,10 @@ class IngestionConfig(_Section):
     category_llm: bool                  # last resort for pages with no label and no matching rule
 
 
+class SecretsConfig(_Section):
+    cache_ttl_seconds: int              # Vault and Secrets Manager values are kept in memory this long (secret_resolver.py)
+
+
 class AppConfig(_Section):
     store: StoreConfig
     llm: LlmConfig
@@ -122,6 +128,7 @@ class AppConfig(_Section):
     conversation: ConversationConfig
     checks: ChecksConfig
     ingestion: IngestionConfig
+    secrets: SecretsConfig
 
 
 # Environment variables that still work (docs, evals and older commands use them) -> the setting they change
@@ -153,7 +160,9 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, overrides: list[str] | N
         dotted, _, raw = item.partition("=")
         _set_dotted(data, dotted.strip(), yaml.safe_load(raw))
     data["store"]["schema_name"] = data["store"].pop("schema")   # "schema" is a reserved name on Pydantic models
-    return AppConfig.model_validate(data)
+    cfg = AppConfig.model_validate(data)
+    secret_resolver.configure(cfg.secrets.cache_ttl_seconds)
+    return cfg
 
 
 def _from_env(env_name: str, raw: str):

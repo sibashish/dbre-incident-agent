@@ -4,6 +4,8 @@ import re
 import requests
 from dotenv import dotenv_values
 
+from secret_resolver import env_secret
+
 ALLOWED_PROJECT = "DBRE"  # Jira project key and Confluence space key; the AI project and space hold real work
 
 
@@ -28,7 +30,7 @@ class Atlassian:
     def __init__(self):
         env = dotenv_values(".env")
         self.base = env["ATLASSIAN_BASE_URL"].rstrip("/")
-        self.auth = (env["ATLASSIAN_EMAIL"], env["ATLASSIAN_API_TOKEN"])
+        self.auth = (env["ATLASSIAN_EMAIL"], env_secret("ATLASSIAN_API_TOKEN", env))
 
     def call(self, method: str, path: str, **kwargs) -> dict | list:
         """`path` starts at the site root, e.g. /rest/api/3/field or /wiki/api/v2/pages."""

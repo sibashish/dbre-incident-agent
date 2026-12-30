@@ -9,7 +9,6 @@ Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /
 LangSmith tracing needs no code here: LANGSMITH_TRACING=true, LANGSMITH_API_KEY and LANGSMITH_PROJECT in the environment.
 """
 import hmac
-import os
 import uuid
 from contextlib import asynccontextmanager
 
@@ -18,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from config import AppConfig, load_config
 from helper.checkpoint_helper import build_checkpointer
+from secret_resolver import env_secret
 from incident_agent_langgraph import (
     build_incident_graph,
     pending_question,
@@ -75,7 +75,7 @@ def to_incident_response(thread_id: str, state: dict, pending: dict | None = Non
 
 
 def require_api_key(x_api_key: str | None = Header(None)) -> None:
-    expected = os.environ.get("INCIDENT_API_KEY", "")
+    expected = env_secret("INCIDENT_API_KEY", default="")
     if expected and not hmac.compare_digest(x_api_key or "", expected):
         raise HTTPException(status_code=401, detail="Missing or wrong X-API-Key.")
 

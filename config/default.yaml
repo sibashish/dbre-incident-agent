@@ -95,3 +95,6 @@ ingestion:                    # [storage] changing any of these needs `python -m
   max_delete_fraction: 0.5    # delete check (--reconcile, and every full load): stops instead of removing more than this share of the stored records (a permission change looks like a mass delete)
   sync_overlap_minutes: 15    # incremental sync: start this long before the saved cursor (JQL has minute precision; the content hash skips unchanged records)
   category_llm: true          # a page with no label and no matching rule is classified by the LLM (title and opening text); false: "supporting"
+
+secrets:                      # tokens and keys are read through secret_resolver.py: a setting or environment variable holds a reference (env:, file:, vault:, awssm:) or a plain value
+  cache_ttl_seconds: 300      # Vault and Secrets Manager values are cached in memory this long; on a refusal the value is dropped and fetched once more

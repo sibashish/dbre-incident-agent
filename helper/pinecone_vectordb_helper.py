@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from pinecone import Pinecone, ServerlessSpec
 
 from helper.gemini_helper import call_gemini, embed_text
+from secret_resolver import env_secret
 from helper.vector_database_helper_gemini import RerankedList, SearchMode
 
 load_dotenv()
@@ -22,7 +23,9 @@ def build_pinecone_client() -> Pinecone:
     """Returns a cached Pinecone SDK client initialized from PINECONE_API_KEY."""
     global _PC_CLIENT
     if _PC_CLIENT is None:
-        api_key = os.environ["PINECONE_API_KEY"]
+        api_key = env_secret("PINECONE_API_KEY")
+        if not api_key:
+            raise KeyError("PINECONE_API_KEY")
         _PC_CLIENT = Pinecone(api_key=api_key)
     return _PC_CLIENT
 

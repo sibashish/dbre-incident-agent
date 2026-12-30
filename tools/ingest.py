@@ -5,6 +5,7 @@ from dotenv import dotenv_values
 
 from config import load_config
 from ingestion import run_ingestion
+from secret_resolver import env_secret
 from helper.ingestion_store import reset_source
 from sources.base import Tenant
 from sources.confluence import ConfluenceConnector
@@ -30,7 +31,7 @@ def main() -> None:
     verify_target_available(store.target)
     env = dotenv_values(".env")
     tenant = Tenant(args.tenant, env["ATLASSIAN_BASE_URL"])
-    credentials = (env["ATLASSIAN_BASE_URL"], env["ATLASSIAN_EMAIL"], env["ATLASSIAN_API_TOKEN"], args.project)
+    credentials = (env["ATLASSIAN_BASE_URL"], env["ATLASSIAN_EMAIL"], env_secret("ATLASSIAN_API_TOKEN", env), args.project)
     connector, table = ((JiraConnector, store.tickets_table) if args.source == "jira"
                         else (ConfluenceConnector, store.documents_table))
 

@@ -839,13 +839,13 @@ The pod authenticates to Vault with its Kubernetes service account, so it carrie
 
 ---
 
-### 12.3 Secrets: API keys and tokens from Vault (decided 2026-12-29, not built; build tracker A17)
+### 12.3 Secrets: API keys and tokens from Vault (decided 2026-12-29, built 2026-12-30 as `secret_resolver.py`; build tracker A17)
 
 One rule for every credential the system uses: the Jira, Confluence and Notion tokens, the LLM and embedding keys, the Pinecone key, the database credentials of 12.1 and the `credentials_ref` of the cluster inventory. **Code and config hold a reference, never the value**, and one small resolver turns the reference into the secret at the moment it is needed.
 
 **References.** A setting names where its secret lives: `env:ATLASSIAN_API_TOKEN`, `file:/var/run/secrets/atlassian/token`, `vault:secret/data/acme/atlassian#api_token` (KV v2 path, then the field) or `awssm:arn:aws:secretsmanager:...#password`. A bare name is read as `env:` so today's `.env` setups keep working.
 
-**The resolver** (`secrets.py`, plain functions): `get_secret(ref) -> str`, with these providers behind it.
+**The resolver** (`secret_resolver.py`, plain functions; not `secrets.py`, which would shadow the standard library module): `get_secret(ref) -> str`, with these providers behind it.
 
 | Provider | Use | Notes |
 |---|---|---|

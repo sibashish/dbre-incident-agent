@@ -56,6 +56,11 @@ from helper.vector_database_helper_gemini import (
 REDACTIONS = (
     (r"(?i)\b(password|passwd|pwd|secret|token)\s*[=:]\s*\S+", r"\1=<redacted>"),
     (r"\bAKIA[0-9A-Z]{16}\b", "<aws-access-key>"),
+    (r"\b(?:hvs|hvb|hvr)\.[A-Za-z0-9_-]{20,}", "<vault-token>"),
+    (r"\bsk-ant-[A-Za-z0-9_-]{20,}", "<api-key>"),
+    (r"\bATATT[A-Za-z0-9_=-]{20,}", "<atlassian-token>"),
+    (r"\bAIza[0-9A-Za-z_-]{30,}", "<api-key>"),
+    (r"\bpcsk_[A-Za-z0-9_-]{20,}", "<api-key>"),
     (r"\barn:aws[\w-]*:[^\s]+", "<arn>"),
     (r"\b\d{12}\b", "<account-id>"),
     (r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b", "<email>"),

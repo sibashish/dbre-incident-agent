@@ -14,6 +14,8 @@ import httpx2
 from langsmith import traceable
 from pydantic import BaseModel
 
+from secret_resolver import env_secret
+
 load_dotenv()
 
 # Default paths are anchored to the repo root, so running from another folder doesn't scatter log or cache files
@@ -38,7 +40,7 @@ logger = logging.getLogger("gemini_helper")
 
 # 15-second timeout (15,000 ms) so stalled requests fail fast and trigger fallback
 client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY"),
+    api_key=env_secret("GEMINI_API_KEY"),
     http_options=types.HttpOptions(timeout=15_000),
 )
 
