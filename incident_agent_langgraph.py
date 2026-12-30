@@ -21,6 +21,7 @@ from langgraph.types import Command, Send, interrupt
 
 from config import AppConfig, load_config
 from dbre.engines import VERSION_QUESTIONS
+from dbre.inventory import load_inventory
 from helper.checkpoint_helper import build_checkpointer
 from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
@@ -81,7 +82,8 @@ class IncidentState(TypedDict, total=False):
     """What flows between the nodes; each node returns only the keys it sets."""
     symptom: str
     engine: str | None
-    engine_version: str | None                          # from the symptom or the engineer's answer; None = unknown
+    engine_version: str | None                          # from the symptom, the inventory or the engineer's answer; None = unknown
+    cluster: str | None                                 # the inventory cluster the symptom names, if exactly one
     source: SearchSource                               # input of one search_source branch (set by Send)
     hits: Annotated[dict[str, list[dict]], merge_hits]  # written by the parallel searches
     ticket_hits: list[dict]
@@ -268,21 +270,31 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
 
     can_ask_version = checkpointer is not None and cfg.checks.ask_version   # interrupt() needs a checkpointer
 
+    inventory = load_inventory(cfg.checks.inventory_file)
+
     def ensure_version(state: IncidentState) -> IncidentState:
-        """The database version, found in Python; asked of the engineer only when the symptom has none or two.
-        After the gate, so an off-topic question never gets a version prompt."""
+        """The database version: typed in the symptom, else from the inventory cluster the symptom names, else asked
+        of the engineer (only when the symptom has none or two). After the gate, so an off-topic question never gets a prompt."""
         engine = state.get("engine")
+        update: IncidentState = {}
+        cluster = inventory.find(state["symptom"]).cluster   # a name that matches two clusters counts as no match
+        if cluster and engine is None:
+            engine = update["engine"] = cluster.engine       # "orders-db is lagging": the inventory knows the engine
+        if cluster and cluster.engine == engine:
+            update["cluster"] = cluster.name
         if engine not in VERSION_PATTERNS:   # no checks for this engine (or none detected): nothing to ask
-            return {}
+            return update
         version = detect_engine_version(state["symptom"], engine)
         if version not in (None, VERSION_AMBIGUOUS):
-            return {"engine_version": version}
+            return {**update, "engine_version": version}
+        if cluster and cluster.engine == engine and cluster.version:
+            return {**update, "engine_version": cluster.version}
         if not can_ask_version:
-            return {"engine_version": None}
+            return {**update, "engine_version": None}
         reason = "ambiguous" if version == VERSION_AMBIGUOUS else "missing"
         # the node runs again from the top when resumed; the detection above is cheap and gives the same result
         answer = interrupt({"needs_version": True, "engine": engine, "reason": reason, "question": VERSION_QUESTIONS[reason].format(engine=engine)})
-        return {"engine_version": parse_version_answer(answer)}
+        return {**update, "engine_version": parse_version_answer(answer)}
 
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored (no LLM)."""

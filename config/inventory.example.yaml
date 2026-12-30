@@ -1,0 +1,21 @@
+# Cluster inventory (build tracker A2). Copy to config/inventory.yaml (gitignored, customer data) and fill it in.
+# Engineers type the name they use, often a CNAME or an A record, so list those as aliases.
+# Never put a password here: credentials_ref is the NAME of a secret or environment variable.
+clusters:
+  - name: orders-prod             # the inventory's own id for the cluster
+    engine: mysql                 # a family from ENGINE_PATTERNS: mysql | postgres | ...
+    version: "8.0.36"             # optional; leave out when unsure, the agent then asks
+    endpoint: orders.cluster-abc123.us-east-1.rds.amazonaws.com   # the real cluster endpoint; the diagnosis tools connect to it
+    aliases:                      # CNAMEs and A records engineers type instead of the endpoint
+      - orders-db.prod.example.com
+      - orders-ro.prod.example.com
+    short_name: ordersdb          # the everyday label
+    credentials_ref: ORDERS_PROD_READONLY
+  - name: billing-prod
+    engine: postgres
+    version: "16.2"
+    endpoint: billing.cluster-def456.us-east-1.rds.amazonaws.com
+    aliases:
+      - billing-db.prod.example.com
+    short_name: billingdb
+    credentials_ref: BILLING_PROD_READONLY

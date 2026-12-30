@@ -15,3 +15,6 @@ notes/
 # Local embedding cache (helper/gemini_helper.py)
 .cache/
 CLAUDE.local.md
+
+# Customer cluster inventory (config/inventory.example.yaml is the template)
+config/inventory.yaml
