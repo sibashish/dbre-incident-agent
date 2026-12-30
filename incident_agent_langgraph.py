@@ -8,6 +8,7 @@ keeps the incident (references, messages, summary) between runs. The ReAct versi
     python incident_agent_langgraph.py "MySQL replica lag keeps growing"
     python incident_agent_langgraph.py --draw
 """
+import logging
 import uuid
 from typing import Annotated, Literal, TypedDict
 
@@ -22,10 +23,12 @@ from langgraph.types import Command, Send, interrupt
 from config import AppConfig, load_config
 from dbre.engines import VERSION_QUESTIONS
 from dbre.inventory import load_inventory
+from checks import TicketCheck
 from helper.checkpoint_helper import build_checkpointer
 from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
 from helper.reranker_helper import is_reranker_enabled, is_reranker_installed
+from ticket_check import check_ticket as run_ticket_check, compose_ticket_check, refresh_record
 from vectordb_rag_troubleshooting import (
     GUIDANCE_SYSTEM_INSTRUCTION,
     VERSION_AMBIGUOUS,
@@ -84,6 +87,8 @@ class IncidentState(TypedDict, total=False):
     engine: str | None
     engine_version: str | None                          # from the symptom, the inventory or the engineer's answer; None = unknown
     cluster: str | None                                 # the inventory cluster the symptom names, if exactly one
+    ticket_check: TicketCheck                           # the check of the top approved ticket (absent when skipped or failed)
+    ticket_check_id: str                                # that ticket's key
     source: SearchSource                               # input of one search_source branch (set by Send)
     hits: Annotated[dict[str, list[dict]], merge_hits]  # written by the parallel searches
     ticket_hits: list[dict]
@@ -296,8 +301,26 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         answer = interrupt({"needs_version": True, "engine": engine, "reason": reason, "question": VERSION_QUESTIONS[reason].format(engine=engine)})
         return {**update, "engine_version": parse_version_answer(answer)}
 
+    def check_top_ticket(state: IncidentState) -> IncidentState:
+        """Design 8a step 4: one LLM call on the top gate-approved ticket. It only adds to Section 1, so a failed call
+        leaves the answer as it was."""
+        if not (with_guidance and cfg.checks.ticket_check):
+            return {}
+        _, tickets = split_approved(select_approved(state["gate"], sources, state["hits"]))
+        if not tickets:
+            return {}
+        record = refresh_record(tickets[0])
+        try:
+            check = run_ticket_check(record, state["symptom"], state.get("engine"), state.get("engine_version"),
+                                     cfg.llm.provider, llm=call_llm)
+        except Exception as error:   # noqa: BLE001 (a provider error, a refusal or a bad schema must not stop the incident)
+            logging.warning("ticket check failed for %s: %s", record["metadata"].get("jira_ref"), error)
+            return {}
+        return {"ticket_check": check, "ticket_check_id": record["metadata"].get("jira_ref", "N/A")}
+
     def references(state: IncidentState) -> IncidentState:
-        """Section 1: only what the gate picked from the retrieved candidates, shown as stored (no LLM)."""
+        """Section 1: only what the gate picked from the retrieved candidates, shown as stored; the ticket check
+        (design 8a) is appended below it when it ran."""
         matched_standard, verified_jiras = split_approved(select_approved(state["gate"], sources, state["hits"]))
         text = compose_internal_references(
             matched_standard,
@@ -305,6 +328,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
             engine=state["engine"],
             stale_after_days=cfg.display.stale_after_days,
         )
+        if state.get("ticket_check"):
+            text += "\n" + compose_ticket_check(state["ticket_check_id"], state["ticket_check"])
         return {"references": text}
 
     def lookup_sources(state: IncidentState) -> IncidentState:
@@ -425,6 +450,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_node("join", join)
     graph.add_node("gate", gate)
     graph.add_node("ensure_version", ensure_version)
+    graph.add_node("check_top_ticket", check_top_ticket)
     graph.add_node("references", references)
     graph.add_node("guidance", guidance)
     graph.add_node("reject", reject)
@@ -434,7 +460,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_edge("search_source", "join")
     graph.add_edge("join", "gate")
     graph.add_conditional_edges("gate", route_after_gate, {"ensure_version": "ensure_version", "reject": "reject"})
-    graph.add_edge("ensure_version", "references")
+    graph.add_edge("ensure_version", "check_top_ticket")
+    graph.add_edge("check_top_ticket", "references")
     graph.add_edge("references", "lookup_sources")
     graph.add_edge("lookup_sources", "guidance")
     graph.add_edge("guidance", END)

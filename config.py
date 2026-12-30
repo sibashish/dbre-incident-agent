@@ -91,6 +91,7 @@ class ConversationConfig(_Section):
 
 class ChecksConfig(_Section):
     ask_version: bool                   # ask the engineer for the database version when the symptom has none (needs a checkpointer)
+    ticket_check: bool                  # one LLM call on the top approved ticket: verdict from its comments, notes (design 8a)
     inventory_file: str | None          # cluster inventory YAML; a missing file or null turns the lookup off
 
 
