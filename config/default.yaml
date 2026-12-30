@@ -60,6 +60,7 @@ web_search:
 
 display:
   stale_after_days: 730       # records older than this get a staleness warning in Section 1
+  page_size: 3                # approved records that were not checked are listed this many at a time; /more shows the next page
 
 conversation:
   checkpointer: memory         # graph: memory (incidents lost on exit) | postgres (kept in the store's schema; Postgres targets only; resume with --resume <thread>)

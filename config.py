@@ -76,6 +76,7 @@ class WebSearchConfig(_Section):
 
 class DisplayConfig(_Section):
     stale_after_days: int
+    page_size: int                      # records the addendum shows at once; /more shows the next page
 
 
 class ConversationConfig(_Section):

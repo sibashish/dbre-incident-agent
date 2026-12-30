@@ -23,6 +23,7 @@ from langgraph.types import Command, Send, interrupt
 from config import AppConfig, load_config
 from dbre.engines import VERSION_QUESTIONS
 from dbre.inventory import load_inventory
+from addendum import compose_addendum, compose_addendum_page, to_addendum_row
 from checks import DocumentCheck, TicketCheck
 from document_check import check_document as run_document_check, compose_document_check
 from helper.checkpoint_helper import build_checkpointer
@@ -92,6 +93,8 @@ class IncidentState(TypedDict, total=False):
     ticket_check_id: str                                # that ticket's key
     document_check: DocumentCheck                       # the check of the approved playbook (absent when skipped or failed)
     document_check_id: str                              # that playbook's standard_id
+    addendum: list[dict]                                # approved records that were not checked, one row each (addendum.py)
+    addendum_shown: int                                 # how many of those rows /more has already shown
     source: SearchSource                               # input of one search_source branch (set by Send)
     hits: Annotated[dict[str, list[dict]], merge_hits]  # written by the parallel searches
     ticket_hits: list[dict]
@@ -342,6 +345,10 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored; the ticket check
         (design 8a) is appended below it when it ran."""
         matched_standard, verified_jiras = split_approved(select_approved(state["gate"], sources, state["hits"]))
+        rows: list[dict] = []
+        if state.get("ticket_check") and len(verified_jiras) > 1:   # the top ticket is checked; the others get one line each
+            rows = [to_addendum_row(record) for record in verified_jiras[1:]]
+            verified_jiras = verified_jiras[:1]
         text = compose_internal_references(
             matched_standard,
             verified_jiras,
@@ -352,7 +359,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
             text += "\n" + compose_ticket_check(state["ticket_check_id"], state["ticket_check"])
         if state.get("document_check"):
             text += "\n" + compose_document_check(state["document_check_id"], state["document_check"])
-        return {"references": text}
+        text += compose_addendum(rows, 0, cfg.display.page_size)
+        return {"references": text, "addendum": rows, "addendum_shown": min(len(rows), cfg.display.page_size)}
 
     def lookup_sources(state: IncidentState) -> IncidentState:
         """kb_sources: link, lifecycle and owner of the records the gate approved (Postgres targets only)."""
@@ -535,6 +543,7 @@ SHELL_HELP = (
     "  /search <text>    run a new search and gate; the references of this incident are replaced\n"
     "  /compare <ID>     send one reference (ticket or playbook ID) to the AI and compare it with its advice\n"
     "  /summary          summarise this incident for a ticket or postmortem\n"
+    "  /more             show the next page of the approved records that were not checked\n"
     "  /new              start a new incident\n"
     "  /help             this list\n"
     "  exit              quit"
@@ -552,9 +561,21 @@ def replace_references(graph, thread_id: str, text: str, cfg: AppConfig) -> str:
     update = {
         "engine": engine, "hits": hits, "ticket_hits": hits.get("tickets", []), "document_hits": hits.get("documents", []),
         "gate": decision, "references": references, "source_rows": query_sources(decision.all_ids(), store=cfg.store),
+        "addendum": [], "addendum_shown": 0,   # a new search lists every approved ticket in full, so nothing is left for /more
     }
     graph.update_state({"configurable": {"thread_id": thread_id}}, update, as_node="guidance")   # guidance -> END: nothing pending
     return f"References updated for: {text}\n\n{references}"
+
+
+def show_more(graph, thread_id: str, state: IncidentState, cfg: AppConfig) -> str:
+    """/more: the next page of the addendum. No LLM, nothing fetched again; the position is kept in the thread."""
+    rows, shown = state.get("addendum", []), state.get("addendum_shown", 0)
+    page = compose_addendum_page(rows, shown, cfg.display.page_size)
+    if not page:
+        return "No more related records."
+    graph.update_state({"configurable": {"thread_id": thread_id}},
+                       {"addendum_shown": min(len(rows), shown + cfg.display.page_size)}, as_node="guidance")
+    return "Other approved records (not checked, no AI used):\n" + page
 
 
 def run_command(graph, thread_id: str, cfg: AppConfig, line: str) -> tuple[str, str | None]:
@@ -576,6 +597,8 @@ def run_command(graph, thread_id: str, cfg: AppConfig, line: str) -> tuple[str, 
         return "continue", SHELL_HELP
     if command == "/sources":
         return "continue", state["references"]
+    if command == "/more":
+        return "continue", show_more(graph, thread_id, state, cfg)
     if command == "/search":
         return "continue", replace_references(graph, thread_id, arg, cfg) if arg else "Usage: /search <text>"
     standard, tickets = split_approved(select_approved(state["gate"], search_sources(cfg), state["hits"]))

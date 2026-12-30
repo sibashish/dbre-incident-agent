@@ -36,7 +36,7 @@ class SymptomRequest(BaseModel):
 
 
 class MessageRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS, description="A follow-up question, or /sources, /search <text>, /compare <ID>, /summary.")
+    text: str = Field(min_length=1, max_length=MAX_TEXT_CHARS, description="A follow-up question, or /sources, /more, /search <text>, /compare <ID>, /summary.")
 
 
 class VersionRequest(BaseModel):
