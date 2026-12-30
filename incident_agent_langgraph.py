@@ -20,6 +20,7 @@ from langgraph.prebuilt import InjectedState, ToolNode
 from langgraph.types import Command, Send, interrupt
 
 from config import AppConfig, load_config
+from dbre.engines import VERSION_QUESTIONS
 from helper.checkpoint_helper import build_checkpointer
 from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
@@ -55,10 +56,6 @@ from vectordb_rag_troubleshooting import (
 )
 
 NO_INCIDENT_MESSAGE = "There is no open incident on this thread. Start with a symptom."
-VERSION_QUESTIONS = {
-    "missing": "Which {engine} version is affected? Give a version such as 8.0.36, or say I don't know.",
-    "ambiguous": "The symptom names more than one {engine} version. Which one has the problem? Give a version such as 8.0.36, or say I don't know.",
-}
 FOLLOWUP_TOOL_RULES = (
     "You can look things up with read-only tools. Use them only when the question needs internal records or a new "
     "search; otherwise answer from the conversation. Search results are unvetted candidates: say which record each "

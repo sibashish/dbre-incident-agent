@@ -24,6 +24,10 @@ VERSION_PATTERNS = {
     "postgres": rf"\b(?:postgres(?:ql)?|psql|pg)[\s:_-]{{0,2}}{_VERSION}|\bversion\s+{_VERSION}",
 }
 VERSION_AMBIGUOUS = "ambiguous"
+VERSION_QUESTIONS = {
+    "missing": "Which {engine} version is affected? Give a version such as 8.0.36, or say I don't know.",
+    "ambiguous": "The symptom names more than one {engine} version. Which one has the problem? Give a version such as 8.0.36, or say I don't know.",
+}
 
 
 def detect_engine_family(query: str) -> str | None:
