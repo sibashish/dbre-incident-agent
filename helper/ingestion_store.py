@@ -77,7 +77,7 @@ def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: st
     searchable = [chunk for chunk in chunked.chunks if chunk.level != "parent"]
     parents = [chunk for chunk in chunked.chunks if chunk.level == "parent"]
     vectors = [embed_text(chunk.embed_text, dimensions=dimensions) for chunk in searchable]  # before the transaction
-    metadata = {**doc.metadata, "doc_id": doc.doc_id, "url": doc.url, "source_system": doc.source}
+    metadata = {**doc.metadata, "doc_id": doc.doc_id, "url": doc.url, "source_system": doc.source, "lifecycle": doc.lifecycle}
     parent_spans = {p.chunk_id: p for p in parents}
     leaf_counts = Counter(chunk.parent_id for chunk in searchable if chunk.parent_id)
     with build_pg_connection(db_target=db_target) as conn:
@@ -167,6 +167,23 @@ def delete_document(doc_id: str, table_name: str, db_target: DbTarget | None = N
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
                 cur.execute(f"DELETE FROM {table} WHERE doc_id = %s;", (doc_id,))
+        conn.commit()
+
+
+def source_doc_ids(sources_table: str, tenant_id: str, source: str, db_target: DbTarget | None = None) -> set[str]:
+    """doc_ids of one tenant's source that are in kb_sources and not already tombstoned."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT doc_id FROM {sources_table} WHERE source_system = %s AND doc_id LIKE %s "
+                        f"AND lifecycle IS DISTINCT FROM 'deleted';", (source, f"{tenant_id}:{source}:%"))
+            return {row[0] for row in cur.fetchall()}
+
+
+def mark_sources(sources_table: str, doc_ids: list[str], lifecycle: str, db_target: DbTarget | None = None) -> None:
+    """Sets the lifecycle of kb_sources rows: a "deleted" row is the tombstone (the record is gone from the store)."""
+    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"UPDATE {sources_table} SET lifecycle = %s WHERE doc_id = ANY(%s);", (lifecycle, doc_ids))
         conn.commit()
 
 

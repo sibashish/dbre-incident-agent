@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from chunking.strategies import ChunkConfig, chunk_document
 from config import IngestionConfig, StoreConfig
 from helper.ingestion_store import (create_ingestion_tables, create_sync_state_table, read_cursor, stored_hashes,
-                                    store_document, write_cursor)
+                                    store_document, write_cursor, source_doc_ids, mark_sources, delete_document)
 from helper.vector_database_helper_gemini import create_sources_table, store_source_rows
 from helper.llm import call_llm
 from sources.base import SourceConnector, SourceDocument, Tenant
@@ -29,6 +29,8 @@ class IngestionReport:
     ingested: int
     skipped: int
     chunks: int
+    obsolete: int = 0           # records stored this run with the obsolete label
+    deleted: int = 0            # records removed because they no longer exist at the source
     mode: str = "full"          # "full" (no cursor yet, or forced) or "incremental"
     cursor: str | None = None   # the saved cursor after this run
 
@@ -85,10 +87,32 @@ def is_excluded(doc: SourceDocument, cfg: IngestionConfig) -> bool:
     return doc.title in cfg.exclude_titles or doc.title.startswith(tuple(cfg.exclude_title_prefixes))
 
 
+def reconcile_deleted(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str, cfg: IngestionConfig) -> int:
+    """Records that are stored but no longer at the source are tombstoned: chunks removed at once, the kb_sources row kept
+    with lifecycle "deleted". Stops (raises) instead of deleting when the source listed nothing, or when the delete would
+    remove more than `max_delete_fraction` of what is stored: a lost permission or an API error looks like a mass delete."""
+    pg_table = to_pg_table_name(table, store.schema_name)
+    sources_table = to_pg_table_name(store.sources_table, store.schema_name)
+    at_source = {f"{tenant.tenant_id}:{connector.source}:{native_id}" for native_id in connector.list_ids(tenant)}
+    stored = source_doc_ids(sources_table, tenant.tenant_id, connector.source, db_target=store.target)
+    gone = sorted(stored - at_source)
+    if not gone:
+        return 0
+    if not at_source or len(gone) / len(stored) > cfg.max_delete_fraction:
+        raise RuntimeError(f"Delete check stopped: {len(gone)} of {len(stored)} stored {connector.source} records are missing at "
+                           f"the source ({len(at_source)} listed). Check the service account's access, then rerun with --full "
+                           f"or raise ingestion.max_delete_fraction.")
+    for doc_id in gone:
+        delete_document(doc_id, pg_table, db_target=store.target)
+    mark_sources(sources_table, gone, "deleted", db_target=store.target)
+    return len(gone)
+
+
 def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig, table: str,
-                  cfg: IngestionConfig, dimensions: int = 768, full: bool = False) -> IngestionReport:
+                  cfg: IngestionConfig, dimensions: int = 768, full: bool = False, reconcile: bool = False) -> IngestionReport:
     """Incremental when a cursor is saved (only what changed since, minus the overlap window), a full load otherwise or
-    when `full` is set. The cursor moves only after every changed document is stored, so a crash repeats work and loses none."""
+    when `full` is set. The cursor moves only after every changed document is stored, so a crash repeats work and loses none.
+    Deletes are found by comparing ids with the source: on a full load and when `reconcile` is set (a nightly job)."""
     pg_table = to_pg_table_name(table, store.schema_name)
     sources_table = to_pg_table_name(store.sources_table, store.schema_name)
     state_table = to_pg_table_name(store.sync_state_table, store.schema_name)
@@ -110,7 +134,10 @@ def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig
     changed = [doc for doc in docs if known.get(doc.doc_id) != doc.content_hash]
 
     chunk_count = 0
+    obsolete = 0
     for doc in changed:
+        if cfg.obsolete_label in doc.metadata.get("labels", []):
+            doc.lifecycle, obsolete = "obsolete", obsolete + 1   # stored for audit, filtered out of retrieval
         doc.category = categorize(doc, cfg)
         chunked = chunk_document(doc, chunk_cfg)
         doc.metadata = store_metadata(doc)  # after chunking: the hash was computed from the source's own metadata
@@ -124,5 +151,9 @@ def run_ingestion(connector: SourceConnector, tenant: Tenant, store: StoreConfig
             cursor = newest_iso
             write_cursor(state_table, tenant.tenant_id, source, connector.scope, cursor, db_target=store.target)
 
+    deleted = 0
+    if reconcile or not used_cursor:
+        deleted = reconcile_deleted(connector, tenant, store, table, cfg)
+
     return IngestionReport(fetched=len(fetched), excluded=len(fetched) - len(docs), ingested=len(changed), skipped=len(docs) - len(changed),
-                           chunks=chunk_count, mode="incremental" if used_cursor else "full", cursor=cursor)
+                           chunks=chunk_count, obsolete=obsolete, deleted=deleted, mode="incremental" if used_cursor else "full", cursor=cursor)

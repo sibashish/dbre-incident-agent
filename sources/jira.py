@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from sources.base import Cursor, LifecycleConfig, SourceDocument, Tenant, with_overlap
+from sources.base import Cursor, SourceDocument, Tenant, with_overlap
 
 FIELDS = ["summary", "description", "labels", "status", "resolution", "issuetype", "priority", "components",
           "created", "updated", "comment"]
@@ -167,5 +167,17 @@ class JiraConnector:
         """Issues updated since the cursor, minus the overlap window. A comment or a status change moves `updated`."""
         return list(self.fetch(tenant, with_overlap(since, overlap_minutes)))
 
-    def retire_obsolete(self, tenant: Tenant, cfg: LifecycleConfig) -> list[SourceDocument]:
-        raise NotImplementedError("slice 5: obsolete and deleted records")
+    def list_ids(self, tenant: Tenant) -> set[str]:
+        """Every issue key of the project, no bodies: what to compare with the store to find deleted issues."""
+        keys, token = set(), None
+        while True:
+            payload = {"jql": f"project = {self.project} ORDER BY key ASC", "fields": ["summary"], "maxResults": 100}
+            if token:
+                payload["nextPageToken"] = token
+            response = self.session.post(f"{self.base_url}/rest/api/3/search/jql", auth=self.auth, json=payload, timeout=20)
+            response.raise_for_status()
+            data = response.json()
+            keys |= {issue["key"] for issue in data["issues"]}
+            token = data.get("nextPageToken")
+            if not token:
+                return keys

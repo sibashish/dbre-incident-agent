@@ -265,7 +265,9 @@ def query_pg_vectors(
     if not 0.0 <= alpha <= 1.0:
         raise ValueError("alpha must be between 0.0 and 1.0")
 
-    where_sql = "WHERE category = %s" if category_filter else ""
+    # records marked obsolete at the source stay stored for audit but are never retrieved; rows without the key are active
+    # (v1 rows, seed rows), so no column is needed on tables that predate ingestion
+    where_sql = "WHERE (metadata->>'lifecycle') IS DISTINCT FROM 'obsolete'" + (" AND category = %s" if category_filter else "")
     filter_params: list[Any] = [category_filter] if category_filter else []
     fetch_limit = top_k * 3 if search_type == "hybrid_rerank" else top_k
 

@@ -22,11 +22,6 @@ class Tenant:
     site: str       # source site or folder this tenant reads, e.g. "acme-dbre.atlassian.net"
 
 
-@dataclass(frozen=True)
-class LifecycleConfig:
-    obsolete_label: str = "kb-obsolete"
-
-
 def compute_content_hash(title: str, body_text: str, metadata: dict) -> str:
     """sha256 over title, body and metadata; metadata key order does not change the hash."""
     payload = json.dumps([title, body_text, metadata], sort_keys=True, ensure_ascii=False, default=str)
@@ -75,6 +70,8 @@ class SourceConnector(Protocol):
         """fetch(since=cursor minus the overlap window)."""
         ...
 
-    def retire_obsolete(self, tenant: Tenant, cfg: LifecycleConfig) -> list[SourceDocument]:
-        """Records marked obsolete or deleted at the source."""
+    def list_ids(self, tenant: Tenant) -> set[str]:
+        """The native ids (Jira key, Confluence page id) of every record that exists at the source now, with no bodies.
+        The ingestion compares them with what is stored to find deletes. Obsolete records come through fetch(): the
+        `kb-obsolete` label is in each record's metadata."""
         ...

@@ -1,7 +1,7 @@
 """Source contract: stable IDs, content hash behaviour, and a fake connector satisfying the protocol."""
 from datetime import datetime, timezone
 
-from sources.base import LifecycleConfig, SourceConnector, SourceDocument, Tenant, compute_content_hash
+from sources.base import SourceConnector, SourceDocument, Tenant, compute_content_hash
 
 WHEN = datetime(2026, 12, 24, tzinfo=timezone.utc)
 
@@ -59,12 +59,12 @@ class FakeConnector:
     def sync_incremental(self, tenant, since):
         return list(self.fetch(tenant, since))
 
-    def retire_obsolete(self, tenant, cfg):
-        return [d for d in self.docs if d.lifecycle != "active"]
+    def list_ids(self, tenant):
+        return {d.doc_id.rsplit(":", 1)[1] for d in self.docs}
 
 
 def test_a_connector_can_be_driven_through_the_contract():
     connector: SourceConnector = FakeConnector([make_doc(), make_doc(lifecycle="obsolete")])
     tenant = Tenant("acme", "acme-dbre.atlassian.net")
     assert len(connector.seed_full(tenant)) == 2
-    assert [d.lifecycle for d in connector.retire_obsolete(tenant, LifecycleConfig())] == ["obsolete"]
+    assert connector.list_ids(tenant) == {"DBRE-104"}

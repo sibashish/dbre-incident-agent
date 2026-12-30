@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument("--tenant", default="acme")
     parser.add_argument("--db-target", choices=["docker", "aurora"], help="default: store.target in config/default.yaml")
     parser.add_argument("--full", action="store_true", help="load everything again instead of only what changed since the saved cursor")
+    parser.add_argument("--reconcile", action="store_true", help="also remove records that no longer exist at the source (always done on a full load; run it nightly)")
     parser.add_argument("--reset", action="store_true", help="drop the target table and this source's kb_sources rows first (v1 seed rows included)")
     args = parser.parse_args()
     guard(args.project)
@@ -38,9 +39,10 @@ def main() -> None:
                      args.source, db_target=store.target,
                      sync_state_table=to_pg_table_name(store.sync_state_table, store.schema_name))
         print(f"Dropped {store.schema_name}.{table} (with parents and sentences) and the {args.source} rows of {store.sources_table}")
-    report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion, full=args.full)
+    report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion, full=args.full, reconcile=args.reconcile)
     print(f"{args.source} -> {table} ({store.target}, {report.mode} load, cursor {report.cursor}): fetched {report.fetched}, excluded {report.excluded}, ingested {report.ingested}, "
-          f"skipped {report.skipped} unchanged, {report.chunks} chunks embedded")
+          f"skipped {report.skipped} unchanged, {report.chunks} chunks embedded, "
+          f"{report.obsolete} obsolete, {report.deleted} deleted")
 
 
 if __name__ == "__main__":

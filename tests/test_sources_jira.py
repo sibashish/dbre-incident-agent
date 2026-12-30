@@ -149,3 +149,9 @@ def test_incremental_sync_starts_before_the_cursor_by_the_overlap_window():
     docs = jira.sync_incremental(TENANT, "2026-12-24T10:00:00+00:00", overlap_minutes=15)
     assert [d.doc_id for d in docs] == ["acme:jira:DBRE-3"]
     assert 'updated >= "2026-12-24 09:45"' in session.calls[0]["jql"] and jira.scope == "DBRE"
+
+
+def test_list_ids_returns_every_key_without_bodies():
+    jira, session = connector([{"issues": [issue("DBRE-3"), issue("DBRE-4")], "nextPageToken": "t2"}, {"issues": [issue("DBRE-9")]}])
+    assert jira.list_ids(TENANT) == {"DBRE-3", "DBRE-4", "DBRE-9"}
+    assert session.calls[0]["fields"] == ["summary"] and session.calls[1]["nextPageToken"] == "t2"

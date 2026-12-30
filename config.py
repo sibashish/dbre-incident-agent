@@ -105,6 +105,8 @@ class IngestionConfig(_Section):
     exclude_title_prefixes: list[str]
     exclude_titles: list[str]
     category_rules: dict[str, str]      # page title prefix -> how_to | standard | supporting
+    obsolete_label: str                 # records carrying this label at the source are stored as obsolete and never retrieved
+    max_delete_fraction: float          # a delete check that would remove more than this share of the stored records stops instead
     sync_overlap_minutes: int           # an incremental sync starts this long before its cursor, so late-landing changes are caught
     category_llm: bool                  # last resort for pages with no label and no matching rule
 

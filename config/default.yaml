@@ -91,5 +91,7 @@ ingestion:                    # [storage] changing any of these needs `python -m
   category_rules:             # a page's category is its Confluence label (how_to | standard | supporting); without one, these title prefixes decide
     "STD-": standard
     "RB-": how_to
+  obsolete_label: kb-obsolete # Jira label or Confluence label that retires a record: kept for audit, never retrieved; removing the label brings it back on the next sync
+  max_delete_fraction: 0.5    # delete check (--reconcile, and every full load): stops instead of removing more than this share of the stored records (a permission change looks like a mass delete)
   sync_overlap_minutes: 15    # incremental sync: start this long before the saved cursor (JQL has minute precision; the content hash skips unchanged records)
   category_llm: true          # a page with no label and no matching rule is classified by the LLM (title and opening text); false: "supporting"

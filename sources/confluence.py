@@ -4,7 +4,7 @@ from typing import Iterator
 
 import requests
 
-from sources.base import Cursor, LifecycleConfig, SourceDocument, Tenant, with_overlap
+from sources.base import Cursor, SourceDocument, Tenant, with_overlap
 from sources.jira import parse_time
 
 KINDS = ("how_to", "standard", "supporting")  # the document categories of the design; a label picks one
@@ -135,5 +135,11 @@ class ConfluenceConnector:
         filtered here, so a change is never missed; sorting by date and stopping early is a later optimisation."""
         return list(self.fetch(tenant, with_overlap(since, overlap_minutes)))
 
-    def retire_obsolete(self, tenant: Tenant, cfg: LifecycleConfig) -> list[SourceDocument]:
-        raise NotImplementedError("slice 5: obsolete and deleted records")
+    def list_ids(self, tenant: Tenant) -> set[str]:
+        """Every current page id of the space, no bodies: what to compare with the store to find deleted pages."""
+        ids, path, params = set(), f"/wiki/api/v2/spaces/{self._space_id()}/pages", {"limit": 250}
+        while path:
+            data = self._get(path, params)
+            ids |= {page["id"] for page in data["results"]}
+            path, params = data.get("_links", {}).get("next"), None
+        return ids

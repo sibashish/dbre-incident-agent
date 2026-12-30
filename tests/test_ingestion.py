@@ -31,10 +31,17 @@ class FakeConnector:
         self.calls.append(("incremental", since, overlap_minutes))
         return self.docs
 
+    def list_ids(self, tenant):
+        self.calls.append("list_ids")
+        return {doc.doc_id.rsplit(":", 1)[1] for doc in self.docs}
+
 
 def fake_storage(monkeypatch, known, cursor=None):
     stored, sources = [], []
-    saved = {"cursor": cursor, "writes": []}
+    saved = {"cursor": cursor, "writes": [], "stored": set(), "deleted": [], "marked": []}
+    monkeypatch.setattr(ingestion, "source_doc_ids", lambda *a, **k: set(saved["stored"]))
+    monkeypatch.setattr(ingestion, "delete_document", lambda doc_id, *a, **k: saved["deleted"].append(doc_id))
+    monkeypatch.setattr(ingestion, "mark_sources", lambda table, ids, lifecycle, **k: saved["marked"].append((sorted(ids), lifecycle)))
     monkeypatch.setattr(ingestion, "create_sync_state_table", lambda *a, **k: None)
     monkeypatch.setattr(ingestion, "read_cursor", lambda *a, **k: saved["cursor"])
     monkeypatch.setattr(ingestion, "write_cursor", lambda table, tenant, source, scope, value, **k: saved["writes"].append(value))
@@ -127,7 +134,7 @@ def test_the_first_run_is_full_and_saves_the_newest_updated_time_as_the_cursor(m
     fake_storage(monkeypatch, {})
     conn = FakeConnector(docs)
     report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion)
-    assert conn.calls == ["full"] and report.mode == "full" and report.cursor == "2026-12-05T08:30:00"
+    assert conn.calls == ["full", "list_ids"] and report.mode == "full" and report.cursor == "2026-12-05T08:30:00"
     assert ingestion._saved["writes"] == ["2026-12-05T08:30:00"]
 
 
@@ -145,7 +152,7 @@ def test_full_forces_a_full_load_even_with_a_cursor(monkeypatch):
     fake_storage(monkeypatch, {}, cursor="2026-12-02T00:00:00")
     conn = FakeConnector([make_doc("jira", "DBRE-1", "DBRE-1: a")])
     report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion, full=True)
-    assert conn.calls == ["full"] and report.mode == "full"
+    assert conn.calls == ["full", "list_ids"] and report.mode == "full"
 
 
 def test_the_cursor_does_not_move_when_storing_fails_halfway(monkeypatch):
@@ -163,3 +170,48 @@ def test_the_cursor_does_not_move_when_storing_fails_halfway(monkeypatch):
     with pytest.raises(RuntimeError):
         ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
     assert ingestion._saved["writes"] == []   # the next run repeats the work and loses none
+
+
+def test_a_record_with_the_obsolete_label_is_stored_as_obsolete(monkeypatch):
+    doc = make_doc("jira", "DBRE-1", "DBRE-1: a")
+    doc.metadata = {**doc.metadata, "labels": ["kb-obsolete"]}
+    stored, sources = fake_storage(monkeypatch, {})
+    report = ingestion.run_ingestion(FakeConnector([doc]), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert report.obsolete == 1 and stored[0].lifecycle == "obsolete" and sources[0]["lifecycle"] == "obsolete"
+    plain = make_doc("jira", "DBRE-2", "DBRE-2: b")
+    stored, _ = fake_storage(monkeypatch, {})
+    ingestion.run_ingestion(FakeConnector([plain]), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert stored[0].lifecycle == "active"
+
+
+def test_a_full_load_removes_records_that_are_gone_from_the_source_and_keeps_a_tombstone(monkeypatch):
+    docs = [make_doc("jira", f"DBRE-{n}", f"DBRE-{n}: x") for n in range(1, 5)]
+    fake_storage(monkeypatch, {})
+    ingestion._saved["stored"] = {d.doc_id for d in docs} | {"acme:jira:DBRE-9"}   # DBRE-9 was deleted in Jira
+    report = ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert report.deleted == 1 and ingestion._saved["deleted"] == ["acme:jira:DBRE-9"]
+    assert ingestion._saved["marked"] == [(["acme:jira:DBRE-9"], "deleted")]
+
+
+def test_an_incremental_run_checks_deletes_only_when_asked(monkeypatch):
+    docs = [make_doc("jira", "DBRE-1", "DBRE-1: x")]
+    fake_storage(monkeypatch, {docs[0].doc_id: docs[0].content_hash}, cursor="2026-12-02T00:00:00")
+    ingestion._saved["stored"] = {docs[0].doc_id, "acme:jira:DBRE-9"}
+    conn = FakeConnector(docs)
+    ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert "list_ids" not in conn.calls and ingestion._saved["deleted"] == []
+    report = ingestion.run_ingestion(conn, TENANT, STORE, STORE.tickets_table, CFG.ingestion, reconcile=True)
+    assert "list_ids" in conn.calls and report.deleted == 1
+
+
+def test_the_delete_check_stops_instead_of_removing_most_of_the_store(monkeypatch):
+    import pytest
+    docs = [make_doc("jira", "DBRE-1", "DBRE-1: x")]
+    fake_storage(monkeypatch, {})
+    ingestion._saved["stored"] = {docs[0].doc_id} | {f"acme:jira:DBRE-{n}" for n in range(10, 19)}   # 9 of 10 would go
+    with pytest.raises(RuntimeError, match="Delete check stopped"):
+        ingestion.run_ingestion(FakeConnector(docs), TENANT, STORE, STORE.tickets_table, CFG.ingestion)
+    assert ingestion._saved["deleted"] == []
+    ingestion._saved["stored"] = {"acme:jira:DBRE-5"}   # the source listed nothing at all
+    with pytest.raises(RuntimeError, match="Delete check stopped"):
+        ingestion.run_ingestion(FakeConnector([]), TENANT, STORE, STORE.tickets_table, CFG.ingestion)

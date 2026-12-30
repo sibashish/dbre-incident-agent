@@ -97,3 +97,10 @@ def test_incremental_sync_returns_only_pages_changed_after_the_cursor_minus_the_
     conn, _ = connector({PAGES: {"results": [old, near, new]}})
     titles = [d.title for d in conn.sync_incremental(TENANT, "2026-12-24T00:00:00+00:00", overlap_minutes=15)]
     assert titles == ["Near", "New"] and conn.scope == "DBRE"   # "Near" landed 10 minutes before the cursor
+
+
+def test_list_ids_follows_the_next_link_and_asks_for_no_bodies():
+    conn, session = connector({PAGES: {"results": [page("1", "A")], "_links": {"next": PAGES + "?cursor=c2"}},
+                               PAGES + "?cursor=c2": {"results": [page("2", "B")]}})
+    assert conn.list_ids(TENANT) == {"1", "2"}
+    assert all("body-format" not in (params or {}) for path, params in session.urls if path.startswith(PAGES))
