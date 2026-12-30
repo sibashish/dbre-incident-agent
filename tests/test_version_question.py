@@ -17,7 +17,7 @@ from incident_agent_langgraph import (
 )
 from vectordb_rag_troubleshooting import parse_version_answer, to_relevance_check
 
-CFG = load_config(environ={}, overrides=["checks.ticket_check=false"])   # ask_version is on by default; the ticket check has its own tests
+CFG = load_config(environ={}, overrides=["checks.ticket_check=false", "checks.document_check=false"])   # ask_version is on by default; the ticket check has its own tests
 
 
 def _fake(monkeypatch, valid: bool = True) -> list[str]:
@@ -78,7 +78,7 @@ def test_without_a_checkpointer_it_never_asks(monkeypatch):
 
 def test_the_setting_turns_the_question_off(monkeypatch):
     _fake(monkeypatch)
-    cfg = load_config(environ={}, overrides=["checks.ask_version=false", "checks.ticket_check=false"])
+    cfg = load_config(environ={}, overrides=["checks.ask_version=false", "checks.ticket_check=false", "checks.document_check=false"])
     state = run_incident("MySQL replica lag keeps growing", cfg, graph=build_incident_graph(cfg, checkpointer=MemorySaver()))
     assert pending_question(state) is None and "DBRE-1" in state["references"]
 

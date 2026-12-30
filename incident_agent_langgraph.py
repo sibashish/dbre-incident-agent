@@ -23,7 +23,8 @@ from langgraph.types import Command, Send, interrupt
 from config import AppConfig, load_config
 from dbre.engines import VERSION_QUESTIONS
 from dbre.inventory import load_inventory
-from checks import TicketCheck
+from checks import DocumentCheck, TicketCheck
+from document_check import check_document as run_document_check, compose_document_check
 from helper.checkpoint_helper import build_checkpointer
 from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
@@ -89,6 +90,8 @@ class IncidentState(TypedDict, total=False):
     cluster: str | None                                 # the inventory cluster the symptom names, if exactly one
     ticket_check: TicketCheck                           # the check of the top approved ticket (absent when skipped or failed)
     ticket_check_id: str                                # that ticket's key
+    document_check: DocumentCheck                       # the check of the approved playbook (absent when skipped or failed)
+    document_check_id: str                              # that playbook's standard_id
     source: SearchSource                               # input of one search_source branch (set by Send)
     hits: Annotated[dict[str, list[dict]], merge_hits]  # written by the parallel searches
     ticket_hits: list[dict]
@@ -318,6 +321,23 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
             return {}
         return {"ticket_check": check, "ticket_check_id": record["metadata"].get("jira_ref", "N/A")}
 
+    def check_top_document(state: IncidentState) -> IncidentState:
+        """Design 8a step 5: does the approved playbook apply to the engineer's version? One LLM call unless `applies_to`
+        already rules it out. Like the ticket check, it only adds to Section 1."""
+        if not (with_guidance and cfg.checks.document_check):
+            return {}
+        standard, _ = split_approved(select_approved(state["gate"], sources, state["hits"]))
+        if not standard:
+            return {}
+        record = refresh_record(standard)
+        try:
+            check = run_document_check(record, state["symptom"], state.get("engine"), state.get("engine_version"),
+                                       cfg.llm.provider, cfg.display.stale_after_days, llm=call_llm)
+        except Exception as error:   # noqa: BLE001 (a provider error, a refusal or a bad schema must not stop the incident)
+            logging.warning("document check failed for %s: %s", record["metadata"].get("standard_id"), error)
+            return {}
+        return {"document_check": check, "document_check_id": record["metadata"].get("standard_id", "N/A")}
+
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored; the ticket check
         (design 8a) is appended below it when it ran."""
@@ -330,6 +350,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         )
         if state.get("ticket_check"):
             text += "\n" + compose_ticket_check(state["ticket_check_id"], state["ticket_check"])
+        if state.get("document_check"):
+            text += "\n" + compose_document_check(state["document_check_id"], state["document_check"])
         return {"references": text}
 
     def lookup_sources(state: IncidentState) -> IncidentState:
@@ -451,6 +473,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_node("gate", gate)
     graph.add_node("ensure_version", ensure_version)
     graph.add_node("check_top_ticket", check_top_ticket)
+    graph.add_node("check_top_document", check_top_document)
     graph.add_node("references", references)
     graph.add_node("guidance", guidance)
     graph.add_node("reject", reject)
@@ -461,7 +484,8 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
     graph.add_edge("join", "gate")
     graph.add_conditional_edges("gate", route_after_gate, {"ensure_version": "ensure_version", "reject": "reject"})
     graph.add_edge("ensure_version", "check_top_ticket")
-    graph.add_edge("check_top_ticket", "references")
+    graph.add_edge("check_top_ticket", "check_top_document")
+    graph.add_edge("check_top_document", "references")
     graph.add_edge("references", "lookup_sources")
     graph.add_edge("lookup_sources", "guidance")
     graph.add_edge("guidance", END)

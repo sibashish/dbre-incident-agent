@@ -74,6 +74,7 @@ conversation:
 checks:                       # checked answer (design 8a)
   ask_version: true           # graph: no version in the symptom -> ask the engineer after the gate (needs a checkpointer; the evals run without one and never ask)
   ticket_check: true          # graph: check the top approved ticket after the version step (one LLM call; the evals run with_guidance=False and skip it)
+  document_check: true        # graph: check the approved playbook after the ticket check (one LLM call; skipped when the evals run with_guidance=False)
   inventory_file: config/inventory.yaml   # clusters by every name engineers use (CNAME, A record, endpoint) with engine and version; see config/inventory.example.yaml; missing file = off
 
 ingestion:                    # [storage] changing any of these needs `python -m tools.ingest --source <s> --reset`

@@ -10,7 +10,7 @@ from config import load_config
 from incident_agent_langgraph import build_incident_graph
 from vectordb_rag_troubleshooting import to_relevance_check
 
-CFG = load_config(environ={}, overrides=["checks.ask_version=false", "checks.ticket_check=false"])   # the version question has its own tests
+CFG = load_config(environ={}, overrides=["checks.ask_version=false", "checks.ticket_check=false", "checks.document_check=false"])   # the version question has its own tests
 
 
 def _hit(hit_id: str) -> dict:
