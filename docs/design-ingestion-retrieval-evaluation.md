@@ -279,7 +279,7 @@ def run_ingestion(tenant_id: str, source: str, mode: str, cfg: AppConfig) -> Syn
         source_docs = connector.sync_incremental(tenant, since=cursor)
 
     # ── 2. Find obsolete and deleted documents ────────────────────────────────
-    retired_docs = connector.retire_obsolete(tenant, cfg=cfg.lifecycle)  # kb-obsolete label, [OBSOLETE] prefix, deletes
+    retired_docs = connector.retire_obsolete(tenant, cfg=cfg.lifecycle)  # sketch; as built: obsolete comes from the label on fetched records, deletes from list_ids() (3.3)
     if mode == "seed" or cfg.lifecycle.reconcile_ids_nightly:           # on: catches deletes that sent no webhook
         retired_docs += find_deleted_by_reconciliation(tenant, connector, cfg=cfg.lifecycle)
 
@@ -391,7 +391,7 @@ class SourceConnector(Protocol):
     def fetch(self, tenant: Tenant, since: Cursor | None) -> Iterator[SourceDocument]: ...
     def seed_full(self, tenant: Tenant) -> list[SourceDocument]: ...                      # initial load: fetch(since=None)
     def sync_incremental(self, tenant: Tenant, since: Cursor) -> list[SourceDocument]: ... # fetch(since=cursor - overlap)
-    def retire_obsolete(self, tenant: Tenant, cfg: LifecycleConfig) -> list[SourceDocument]: ...  # obsolete markers + hard deletes
+    def list_ids(self, tenant: Tenant) -> set[str]: ...  # as built; the sketch had retire_obsolete(): obsolete markers + hard deletes
 ```
 
 Connectors only fetch and classify; chunking, embedding, storing and cursor updates happen in `run_ingestion()` (section 2c), so every source goes through the same visible steps. `seed_full` and `sync_incremental` share `fetch` and differ only in the starting cursor. `SourceDocument` is the normalised shape every source produces:
@@ -423,6 +423,14 @@ class SourceDocument:
 
 Cursors live in `sync_state(tenant_id, source, cursor, last_run_at, last_status)`. The overlap window plus `content_hash` makes re-processing harmless (idempotent upserts).
 
+**As built for Jira and Confluence (2026-12-29, build tracker A6, A6c, A7).** Where the build differs from the table above:
+- **Cursor:** `sync_state(tenant_id, source, scope, cursor, updated_at)`, one row per tenant, source and project or space (`store.sync_state_table`). The cursor is the newest `updated_at` seen and moves only after every changed record is stored, and never back. Without a cursor, or with `--full`, the run is a full load.
+- **Overlap:** `ingestion.sync_overlap_minutes`, default 15 (not 5): JQL has minute precision, and the content hash skips what has not changed.
+- **Jira time zone:** JQL reads dates in the time zone of the token owner's profile, so the connector reads it once from `/rest/api/3/myself` and converts the cursor. Without this an account that is not on UTC would silently miss hours of changes.
+- **Confluence:** the page list is read in full and filtered by `version.createdAt`, so no change is missed; sorting by modified date and stopping early is a later optimisation. CQL is not used.
+- **Deletes:** each connector has `list_ids()` (keys or page ids, no bodies). Ingestion compares them with `kb_sources`: on a full load, and on any run with `--reconcile` (meant for a nightly job), a stored record missing at the source has its chunks removed at once and keeps a `deleted` tombstone row in `kb_sources`. Webhooks are not built. The check stops with an error instead of deleting when the source listed nothing, or when more than `ingestion.max_delete_fraction` (0.5) of the stored records would go: a lost permission or an API error looks exactly like a mass delete.
+- **One sync at a time:** a Postgres session advisory lock per tenant, source and project or space. A second run that starts meanwhile does nothing and reports `locked`; the database releases the lock if the process dies. It needs a direct connection, not a transaction-pooling proxy.
+
 ### 3.4 Obsolete vs deleted vs stale
 
 Three different situations, handled differently:
@@ -432,6 +440,8 @@ Three different situations, handled differently:
 | **Obsolete** (still exists at the source, but must not be used) | standard label **`kb-obsolete`** on Jira issues and Confluence pages (queryable: JQL/CQL `labels = kb-obsolete`); Google Docs: title prefix **`[OBSOLETE]`** or moved to the tenant's `Archive` folder (Drive labels need Google Workspace, so the prefix is the portable rule) | **soft delete**: chunks get `lifecycle = obsolete` and are filtered out of retrieval; kept for audit; purged after `OBSOLETE_RETENTION_DAYS` (default 90) |
 | **Deleted** (gone at the source) | webhook / Drive change, or missing in the nightly ID reconciliation | tombstone, chunks removed from the vector store at once |
 | **Stale** (active but old) | `last_updated` older than `STALE_AFTER_DAYS` (730), as today | still retrieved, shown with the existing staleness warning |
+
+**As built (2026-12-29, build tracker A7).** The `kb-obsolete` label (`ingestion.obsolete_label`) is read from the labels of each fetched record, so no extra API call is needed (a label change moves `updated`, so the incremental sync sees it). The record is stored with lifecycle `obsolete` (column, `kb_sources` and `metadata.lifecycle`) and every search mode filters it out (`metadata->>'lifecycle'`, so tables that predate ingestion need no new column). Removing the label changes the record's hash, so the next sync stores it as active again. `retire_obsolete()` was dropped from the connector contract; `list_ids()` replaces it for deletes (3.3). The `[OBSOLETE]` title prefix for Google Docs and the purge after `OBSOLETE_RETENTION_DAYS` are not built.
 
 Why a label and not a name marker for Jira and Confluence: labels are first-class, searchable in one query, and don't change the title people search for. The marker convention is documented for the customer's admins in `docs/source-conventions.md` (to write).
 
