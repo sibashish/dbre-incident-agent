@@ -5,6 +5,8 @@ import uuid
 from pydantic import BaseModel, Field
 
 from config import AppConfig, load_config, resolve_control_target
+from helper.vector_database_helper_gemini import LEGACY_TENANT
+from tenancy import current_tenant, tenant_scope
 from helper.run_store import PostgresRunStore
 from incident_agent_langgraph import (continue_incident, has_pending_steps, pending_question, resume_incident, run_command,
                                       run_incident, saved_question)
@@ -96,7 +98,7 @@ def to_incident_response(thread_id: str, state: dict, pending: dict | None = Non
 
 def saved_state(graph, thread_id: str) -> dict:
     state = graph.get_state({"configurable": {"thread_id": thread_id}}).values
-    if not state:
+    if not state or state.get("tenant_id", LEGACY_TENANT) != current_tenant():   # another tenant's thread looks the same as no thread
         raise RunError(404, f"No saved incident named {thread_id}.")
     return state
 
@@ -128,6 +130,11 @@ def send_message(text: str, cfg: AppConfig, graph, thread_id: str) -> MessageRes
 
 def execute_run(run: dict, cfg: AppConfig, graph) -> dict:
     """Runs one claimed run (the row of the run store) and returns the response body as a plain dict. Raises RunError."""
+    with tenant_scope(run["tenant_id"]):
+        return _execute(run, cfg, graph)
+
+
+def _execute(run: dict, cfg: AppConfig, graph) -> dict:
     kind, thread_id, payload = run["kind"], run["thread_id"], run["payload"]
     if kind in ("incident", "version", "message") and has_pending_steps(graph, thread_id, run["run_id"]):
         # an earlier attempt stopped part-way (its worker died or shut down): carry on from the checkpoint, don't start over

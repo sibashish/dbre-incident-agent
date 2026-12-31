@@ -57,9 +57,9 @@ def wait_for_drain(worker):
 
 def test_cancelling_a_queued_run_is_immediate_and_a_running_one_gets_a_flag():
     store = InMemoryRunStore()
-    queued = store.enqueue("incident", "t1", {})
+    queued = store.enqueue("incident", "t1", {}, "acme")
     assert store.request_cancel(queued) == "cancelled" and store.claim("w1") is None
-    running = store.enqueue("incident", "t2", {})
+    running = store.enqueue("incident", "t2", {}, "acme")
     store.claim("w1")
     assert store.request_cancel(running) == "running"
     assert store.heartbeat(running, "w1") == {"cancel_requested": True}
@@ -68,7 +68,7 @@ def test_cancelling_a_queued_run_is_immediate_and_a_running_one_gets_a_flag():
 
 def test_a_finished_run_cannot_be_cancelled_and_a_foreign_worker_cannot_finish_or_beat():
     store = InMemoryRunStore()
-    run_id = store.enqueue("incident", "t1", {})
+    run_id = store.enqueue("incident", "t1", {}, "acme")
     store.claim("w1")
     assert store.heartbeat(run_id, "w2") is None and store.finish(run_id, "done", result={}, worker_id="w2") is False
     assert store.finish(run_id, "done", result={}, worker_id="w1") is True
@@ -77,7 +77,7 @@ def test_a_finished_run_cannot_be_cancelled_and_a_foreign_worker_cannot_finish_o
 
 def test_release_hands_a_run_back_without_using_an_attempt():
     store = InMemoryRunStore()
-    run_id = store.enqueue("incident", "t1", {})
+    run_id = store.enqueue("incident", "t1", {}, "acme")
     store.claim("w1")
     assert store.release(run_id, "w1") and store.get(run_id)["status"] == "queued" and store.get(run_id)["attempts"] == 0
     assert store.release(run_id, "w1") is False
@@ -85,7 +85,7 @@ def test_release_hands_a_run_back_without_using_an_attempt():
 
 def test_the_watchdog_requeues_a_silent_run_and_gives_up_after_max_attempts():
     store = InMemoryRunStore()
-    first, second = store.enqueue("incident", "t1", {}), store.enqueue("incident", "t2", {})
+    first, second = store.enqueue("incident", "t1", {}, "acme"), store.enqueue("incident", "t2", {}, "acme")
     store.claim("w1"), store.claim("w1")
     store.rows[second]["attempts"] = 3
     for row in store.rows.values():
@@ -98,7 +98,7 @@ def test_the_watchdog_requeues_a_silent_run_and_gives_up_after_max_attempts():
 
 def test_a_run_with_a_fresh_heartbeat_is_left_alone():
     store = InMemoryRunStore()
-    store.enqueue("incident", "t1", {})
+    store.enqueue("incident", "t1", {}, "acme")
     store.claim("w1")
     assert store.requeue_stale(60, 3) == {"requeued": [], "failed": []}
 
@@ -108,7 +108,7 @@ def test_a_run_with_a_fresh_heartbeat_is_left_alone():
 def test_a_cancel_request_stops_the_run_at_the_next_step_and_the_run_ends_cancelled(monkeypatch):
     s = Setup(monkeypatch)
     worker = s.worker()
-    run_id = s.store.enqueue("incident", "incident-c1", {"symptom": "MySQL replica lag keeps growing"})
+    run_id = s.store.enqueue("incident", "incident-c1", {"symptom": "MySQL replica lag keeps growing"}, "acme")
     s.on_gate(lambda: (s.store.request_cancel(run_id), wait_for_drain(worker)))
     assert worker.process_one() is True
     assert s.store.get(run_id)["status"] == "cancelled"
@@ -119,13 +119,13 @@ def test_a_cancelled_run_does_not_leak_its_steps_into_the_next_run_on_the_thread
     s = Setup(monkeypatch)
     worker = s.worker()
     thread = "incident-c2"
-    cancelled = s.store.enqueue("incident", thread, {"symptom": "MySQL replica lag keeps growing"})
+    cancelled = s.store.enqueue("incident", thread, {"symptom": "MySQL replica lag keeps growing"}, "acme")
     s.on_gate(lambda: (s.store.request_cancel(cancelled), wait_for_drain(worker)))
     worker.process_one()
     assert s.store.get(cancelled)["status"] == "cancelled"
     gate_calls = len(s.gate_calls)
     s.on_gate(lambda: None)
-    asked = s.store.enqueue("message", thread, {"text": "any update?"})     # steps of the cancelled run are still pending on the thread
+    asked = s.store.enqueue("message", thread, {"text": "any update?"}, "acme")     # steps of the cancelled run are still pending on the thread
     worker.process_one()
     assert s.store.get(asked)["status"] == "done"
     assert len(s.gate_calls) == gate_calls and s.llm_calls == ["any update?"]   # only the new question ran, not the cancelled incident's guidance
@@ -134,7 +134,7 @@ def test_a_cancelled_run_does_not_leak_its_steps_into_the_next_run_on_the_thread
 def test_sigterm_hands_the_run_back_and_another_worker_continues_from_the_checkpoint(monkeypatch):
     s = Setup(monkeypatch)
     first, second = s.worker("w1"), s.worker("w2")
-    run_id = s.store.enqueue("incident", "incident-s1", {"symptom": "MySQL replica lag keeps growing"})
+    run_id = s.store.enqueue("incident", "incident-s1", {"symptom": "MySQL replica lag keeps growing"}, "acme")
     s.on_gate(first.stop)                          # SIGTERM arrives while the gate step runs
     assert first.process_one() is True
     row = s.store.get(run_id)
@@ -150,7 +150,7 @@ def test_sigterm_hands_the_run_back_and_another_worker_continues_from_the_checkp
 def test_a_stopping_worker_claims_nothing_more(monkeypatch):
     s = Setup(monkeypatch)
     worker = s.worker()
-    s.store.enqueue("incident", "incident-s2", {"symptom": "MySQL replica lag keeps growing"})
+    s.store.enqueue("incident", "incident-s2", {"symptom": "MySQL replica lag keeps growing"}, "acme")
     worker.stop()
     assert worker.run() == 0 and s.store.claim("w9")["status"] == "running"
 
@@ -158,7 +158,7 @@ def test_a_stopping_worker_claims_nothing_more(monkeypatch):
 def test_a_worker_that_dies_mid_run_is_recovered_by_the_watchdog_from_the_checkpoint(monkeypatch):
     s = Setup(monkeypatch)
     dead, alive = s.worker("dead"), s.worker("alive")
-    run_id = s.store.enqueue("incident", "incident-d1", {"symptom": "MySQL replica lag keeps growing"})
+    run_id = s.store.enqueue("incident", "incident-d1", {"symptom": "MySQL replica lag keeps growing"}, "acme")
 
     def die():
         raise SystemExit("killed")                 # not an Exception: the worker cannot record anything, as in a kill -9
@@ -180,7 +180,7 @@ def test_a_worker_that_dies_mid_run_is_recovered_by_the_watchdog_from_the_checkp
 def test_a_heartbeat_keeps_a_long_run_from_looking_lost(monkeypatch):
     s = Setup(monkeypatch)
     worker = s.worker()
-    run_id = s.store.enqueue("incident", "incident-h1", {"symptom": "MySQL replica lag keeps growing"})
+    run_id = s.store.enqueue("incident", "incident-h1", {"symptom": "MySQL replica lag keeps growing"}, "acme")
     seen = []
     s.store.rows[run_id]["heartbeat_at"] = None
 

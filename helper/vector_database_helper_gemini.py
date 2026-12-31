@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 from helper.gemini_helper import call_gemini, embed_text
+from tenancy import check_tenant_id
 
 load_dotenv()
 
@@ -22,6 +23,12 @@ SearchMode = Literal["dense", "sparse", "hybrid", "hybrid_rerank"]
 DbTarget = Literal["docker", "aurora"]
 
 _AURORA_PASSWORD_CACHE: dict[str, str] = {}
+
+# Row-level security (A9): a connection opened for a tenant becomes this role, which owns nothing and cannot bypass the
+# policies, and says which tenant it acts for. The connecting user (owner, admin) is exempt, so setup and reset still work.
+APP_ROLE = "dbre_app"
+TENANT_SETTING = "app.tenant_id"
+LEGACY_TENANT = "acme"   # rows stored before tenant isolation had no tenant: they were all the first customer's
 
 
 class RerankedList(BaseModel):
@@ -41,10 +48,13 @@ def build_pg_connection(
     db_url: str | None = None,
     register_vec: bool = True,
     db_target: DbTarget | None = None,
+    tenant_id: str | None = None,
 ) -> psycopg.Connection:
     """
     Opens a PostgreSQL connection to local Docker (default) or AWS Aurora (verify-full TLS).
     Set register_vec=False before 'CREATE EXTENSION vector' has been run on a fresh DB.
+    With `tenant_id` the connection acts as that tenant: the database shows it only that tenant's rows and refuses writes
+    for another (row-level security). Without it the connection is the admin's, for setup, reset and counts.
     """
     effective_target = db_target or os.getenv("DB_TARGET", "docker")
 
@@ -77,9 +87,54 @@ def build_pg_connection(
             connect_timeout=int(os.getenv("DB_CONNECT_TIMEOUT", "5")),
         )
 
+    if tenant_id is not None:
+        become_tenant(conn, tenant_id)
     if register_vec:
         register_vector(conn)
     return conn
+
+
+def become_tenant(conn: psycopg.Connection, tenant_id: str) -> None:
+    """Session role dbre_app plus app.tenant_id; committed at once so a later rollback cannot undo it."""
+    check_tenant_id(tenant_id)
+    try:
+        conn.execute(f"SET ROLE {APP_ROLE}")
+    except psycopg.errors.InvalidParameterValue:
+        conn.rollback()
+        conn.close()
+        raise RuntimeError(f"The database role {APP_ROLE} does not exist yet: run seed.py or tools.ingest once (they create it) "
+                           f"before a tenant connection is opened.") from None
+    conn.execute("SELECT set_config(%s, %s, false)", (TENANT_SETTING, tenant_id))
+    conn.commit()
+
+
+def secure_table(conn: psycopg.Connection, table_name: str) -> None:
+    """Row-level security on one table: a tenant sees and writes only rows whose tenant_id is its own; with no tenant set it
+    sees nothing. Adds the tenant_id column if the table predates tenancy (those rows belong to LEGACY_TENANT)."""
+    schema = table_name.rpartition(".")[0] or "public"
+    with conn.cursor() as cur:
+        cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS tenant_id TEXT;")
+        cur.execute(f"UPDATE {table_name} SET tenant_id = %s WHERE tenant_id IS NULL;", (LEGACY_TENANT,))
+        cur.execute(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;")
+        cur.execute(f"DROP POLICY IF EXISTS tenant_isolation ON {table_name};")
+        cur.execute(f"CREATE POLICY tenant_isolation ON {table_name} "
+                    f"USING (tenant_id = current_setting('{TENANT_SETTING}', true)) "
+                    f"WITH CHECK (tenant_id = current_setting('{TENANT_SETTING}', true));")
+        cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {APP_ROLE};")
+        cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table_name} TO {APP_ROLE};")
+        cur.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {schema} TO {APP_ROLE};")
+
+
+def ensure_app_role(conn: psycopg.Connection) -> None:
+    """Creates the role tenants act as, and lets the connecting user switch to it."""
+    with conn.cursor() as cur:
+        cur.execute(f"""
+            DO $$ BEGIN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{APP_ROLE}') THEN
+                    CREATE ROLE {APP_ROLE} NOLOGIN NOBYPASSRLS;
+                END IF;
+            END $$;""")
+        cur.execute(f"GRANT {APP_ROLE} TO CURRENT_USER;")
 
 
 def create_vector_table(
@@ -124,8 +179,10 @@ def create_vector_table(
                 ON {table_name} USING gin (to_tsvector('simple', title || ' ' || content));
                 """
             )
+            ensure_app_role(conn)
+            secure_table(conn, table_name)
         conn.commit()
-    logger.info(f"Initialized '{table_name}' (dims={dimensions}) with HNSW + GIN indexes.")
+    logger.info(f"Initialized '{table_name}' (dims={dimensions}) with HNSW + GIN indexes and tenant row-level security.")
 
 
 def create_sources_table(table_name: str, db_url: str | None = None, db_target: DbTarget | None = None) -> None:
@@ -138,7 +195,7 @@ def create_sources_table(table_name: str, db_url: str | None = None, db_target: 
             cur.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {table_name} (
-                    doc_id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
                     source_system TEXT NOT NULL,
                     content_type TEXT NOT NULL,
                     title TEXT NOT NULL,
@@ -148,40 +205,56 @@ def create_sources_table(table_name: str, db_url: str | None = None, db_target: 
                     owner TEXT,
                     updated_at DATE,
                     content_hash TEXT NOT NULL,
-                    seed_fingerprint TEXT
+                    seed_fingerprint TEXT,
+                    tenant_id TEXT
                 );
                 """
             )
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS tenant_id TEXT;")      # a kb_sources made before A9
+            cur.execute(f"UPDATE {table_name} SET tenant_id = split_part(doc_id, ':', 1) WHERE tenant_id IS NULL AND doc_id LIKE '%:%:%';")
+            ensure_app_role(conn)
+            secure_table(conn, table_name)
+            # one row per tenant and document: two tenants may hold the same doc_id (seed data does). Tables made before A9 had doc_id alone.
+            cur.execute(f"ALTER TABLE {table_name} ALTER COLUMN tenant_id SET NOT NULL;")
+            cur.execute("SELECT conname FROM pg_constraint WHERE conrelid = %s::regclass AND contype = 'p';", (table_name,))
+            primary = cur.fetchone()
+            cur.execute("SELECT count(*) FROM pg_constraint c, unnest(c.conkey) k WHERE c.conrelid = %s::regclass AND c.contype = 'p';", (table_name,))
+            if primary is None or cur.fetchone()[0] == 1:
+                if primary is not None:
+                    cur.execute(f"ALTER TABLE {table_name} DROP CONSTRAINT {primary[0]};")
+                cur.execute(f"ALTER TABLE {table_name} ADD PRIMARY KEY (tenant_id, doc_id);")
         conn.commit()
 
 
-def store_source_rows(rows: list[dict], table_name: str, db_url: str | None = None, db_target: DbTarget | None = None) -> None:
-    """Upserts kb_sources rows by doc_id."""
+def store_source_rows(rows: list[dict], table_name: str, tenant_id: str, db_url: str | None = None,
+                      db_target: DbTarget | None = None) -> None:
+    """Upserts one tenant's kb_sources rows by doc_id. The database refuses a row that belongs to another tenant."""
     columns = ["doc_id", "source_system", "content_type", "title", "url", "category",
-               "lifecycle", "owner", "updated_at", "content_hash", "seed_fingerprint"]
+               "lifecycle", "owner", "updated_at", "content_hash", "seed_fingerprint", "tenant_id"]
     placeholders = ", ".join(["%s"] * len(columns))
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns[1:])
-    with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c not in ("doc_id", "tenant_id"))
+    with build_pg_connection(db_url, register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
             for row in rows:
                 cur.execute(
                     f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders}) "
-                    f"ON CONFLICT (doc_id) DO UPDATE SET {updates};",
-                    [row.get(c) for c in columns],
+                    f"ON CONFLICT (tenant_id, doc_id) DO UPDATE SET {updates};",
+                    [{**row, "tenant_id": tenant_id}.get(c) for c in columns],
                 )
         conn.commit()
 
 
-def query_source_rows(doc_ids: list[str], table_name: str, db_url: str | None = None, db_target: DbTarget | None = None) -> list[dict]:
-    """kb_sources rows for the given doc_ids (link, lifecycle, owner, updated_at)."""
+def query_source_rows(doc_ids: list[str], table_name: str, tenant_id: str, db_url: str | None = None,
+                      db_target: DbTarget | None = None) -> list[dict]:
+    """One tenant's kb_sources rows for the given doc_ids (link, lifecycle, owner, updated_at)."""
     if not doc_ids:
         return []
-    with build_pg_connection(db_url, register_vec=False, db_target=db_target) as conn:
+    with build_pg_connection(db_url, register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT doc_id, source_system, content_type, title, url, lifecycle, owner, updated_at "
-                f"FROM {table_name} WHERE doc_id = ANY(%s) ORDER BY doc_id;",
-                (doc_ids,),
+                f"FROM {table_name} WHERE doc_id = ANY(%s) AND tenant_id = %s ORDER BY doc_id;",
+                (doc_ids, tenant_id),
             )
             names = [column.name for column in cur.description]
             return [dict(zip(names, row)) for row in cur.fetchall()]
@@ -196,20 +269,22 @@ def store_pg_record(
     dimensions: int = 768,
     db_url: str | None = None,
     db_target: DbTarget | None = None,
+    *,
+    tenant_id: str,
 ) -> int:
-    """Vectorizes content and stores the record + metadata in PostgreSQL, returning its new ID."""
+    """Vectorizes content and stores the record + metadata for one tenant in PostgreSQL, returning its new ID."""
     vector = embed_text(f"{title}\n{content}", dimensions=dimensions)
     meta_payload = Jsonb(metadata or {})
 
-    with build_pg_connection(db_url, db_target=db_target) as conn:
+    with build_pg_connection(db_url, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
-                INSERT INTO {table_name} (title, category, content, metadata, embedding)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO {table_name} (title, category, content, metadata, embedding, tenant_id)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 RETURNING id;
                 """,
-                (title, category, content, meta_payload, vector),
+                (title, category, content, meta_payload, vector, tenant_id),
             )
             row = cur.fetchone()
             if row is None:
@@ -226,17 +301,19 @@ def query_pg_record(
     table_name: str = "vector_objects",
     db_url: str | None = None,
     db_target: DbTarget | None = None,
+    *,
+    tenant_id: str,
 ) -> dict[str, Any] | None:
-    """Retrieves a single stored vector object and its metadata by primary key ID."""
-    with build_pg_connection(db_url, db_target=db_target) as conn:
+    """Retrieves a single stored vector object and its metadata by primary key ID, if it is this tenant's."""
+    with build_pg_connection(db_url, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 f"""
                 SELECT id, title, category, content, metadata, embedding, created_at
                 FROM {table_name}
-                WHERE id = %s;
+                WHERE id = %s AND tenant_id = %s;
                 """,
-                (object_id,),
+                (object_id, tenant_id),
             )
             return cur.fetchone()
 
@@ -252,8 +329,11 @@ def query_pg_vectors(
     dimensions: int = 768,
     db_url: str | None = None,
     db_target: DbTarget | None = None,
+    *,
+    tenant_id: str,
 ) -> list[dict[str, Any]]:
     """
+    One tenant's records only: the query filters on tenant_id and the database enforces it again (row-level security).
     Unified retrieval interface supporting 4 production search modes:
       - 'dense': Pure pgvector semantic cosine similarity (<=>)
       - 'sparse': Pure PostgreSQL full-text keyword search (ts_rank_cd + GIN)
@@ -267,11 +347,11 @@ def query_pg_vectors(
 
     # records marked obsolete at the source stay stored for audit but are never retrieved; rows without the key are active
     # (v1 rows, seed rows), so no column is needed on tables that predate ingestion
-    where_sql = "WHERE (metadata->>'lifecycle') IS DISTINCT FROM 'obsolete'" + (" AND category = %s" if category_filter else "")
-    filter_params: list[Any] = [category_filter] if category_filter else []
+    where_sql = "WHERE tenant_id = %s AND (metadata->>'lifecycle') IS DISTINCT FROM 'obsolete'" + (" AND category = %s" if category_filter else "")
+    filter_params: list[Any] = [tenant_id] + ([category_filter] if category_filter else [])
     fetch_limit = top_k * 3 if search_type == "hybrid_rerank" else top_k
 
-    with build_pg_connection(db_url, db_target=db_target) as conn:
+    with build_pg_connection(db_url, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             if search_type == "dense":
                 query_vector = embed_text(query_text, dimensions=dimensions)

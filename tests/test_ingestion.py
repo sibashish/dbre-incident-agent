@@ -48,7 +48,7 @@ def fake_storage(monkeypatch, known, cursor=None):
     monkeypatch.setattr(ingestion, "sync_lock", fake_lock)
     monkeypatch.setattr(ingestion, "source_doc_ids", lambda *a, **k: set(saved["stored"]))
     monkeypatch.setattr(ingestion, "delete_document", lambda doc_id, *a, **k: saved["deleted"].append(doc_id))
-    monkeypatch.setattr(ingestion, "mark_sources", lambda table, ids, lifecycle, **k: saved["marked"].append((sorted(ids), lifecycle)))
+    monkeypatch.setattr(ingestion, "mark_sources", lambda table, ids, lifecycle, tenant_id, **k: saved["marked"].append((sorted(ids), lifecycle)))
     monkeypatch.setattr(ingestion, "create_sync_state_table", lambda *a, **k: None)
     monkeypatch.setattr(ingestion, "read_cursor", lambda *a, **k: saved["cursor"])
     monkeypatch.setattr(ingestion, "write_cursor", lambda table, tenant, source, scope, value, **k: saved["writes"].append(value))

@@ -475,6 +475,8 @@ Rules first, in this order: a source label or space (Confluence label `runbook` 
 - ticket: `Ticket DBRE-104 (Jira incident, PostgreSQL, P2, resolved): <title> …`
 - document: `<title> › <section heading> (how-to, Confluence space DBRE): …`
 
+**As built (2026-12-30, build tracker A9):** row-level security plus a `tenant_id` filter on every query, a role `dbre_app` that connections `SET ROLE` into, `kb_sources` keyed `(tenant_id, doc_id)`, Pinecone namespaces `<tenant>__<table>`; list partitions per tenant are not built. See CLAUDE.md, "Tenant isolation".
+
 **Tenant isolation per collection.** pgvector/Aurora: each `kb_*` table is **list-partitioned by `tenant_id`** with its own HNSW and GIN indexes per partition, plus row-level security on top. Each tenant's search runs on its own index, so the tenant filter costs no recall (a filter applied after an HNSW scan can return too few rows; pgvector 0.8's iterative scans reduce that but are off by default). Pinecone: one namespace per tenant and collection (`acme__kb_tickets`). Qdrant: tenant payload index or a collection per tenant.
 
 ---

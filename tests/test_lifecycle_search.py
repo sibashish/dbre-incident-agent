@@ -29,7 +29,8 @@ def test_every_search_mode_filters_out_obsolete_records(monkeypatch, mode, categ
     log = []
     monkeypatch.setattr(db, "build_pg_connection", lambda *a, **k: FakeConnection(log))
     monkeypatch.setattr(db, "embed_text", lambda *a, **k: [0.0] * 768)
-    db.query_pg_vectors("replica lag", search_type=mode, category_filter=category, table_name="knowledge.kb_tickets")
+    db.query_pg_vectors("replica lag", search_type=mode, category_filter=category, table_name="knowledge.kb_tickets", tenant_id="acme")
     sql = " ".join(log)
     assert "(metadata->>'lifecycle') IS DISTINCT FROM 'obsolete'" in sql
     assert ("AND category = %s" in sql) == (category is not None)
+    assert "WHERE tenant_id = %s" in sql      # and every search mode is limited to the tenant

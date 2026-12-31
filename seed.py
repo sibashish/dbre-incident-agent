@@ -20,6 +20,7 @@ load_dotenv()
 from config import StoreConfig, load_config  # noqa: E402
 from helper.pinecone_vectordb_helper import drop_pinecone_namespace  # noqa: E402
 from helper.vector_database_helper_gemini import build_pg_connection  # noqa: E402
+from tenancy import current_tenant, tenant_namespace, tenant_scope  # noqa: E402
 from seed_data import PLAYBOOK_RECORDS, RUNBOOK_RECORDS, SEED_FINGERPRINT, to_source_rows  # noqa: E402
 from vectordb_rag_troubleshooting import (  # noqa: E402
     create_sources_store,
@@ -63,7 +64,8 @@ def query_sources_status(store: StoreConfig) -> str:
     with build_pg_connection(register_vec=False, db_target=store.target) as conn:
         with conn.cursor() as cur:
             pg_table = to_pg_table_name(store.sources_table, store.schema_name)
-            cur.execute(f"SELECT COUNT(*), COUNT(*) FILTER (WHERE seed_fingerprint = %s) FROM {pg_table};", (SEED_FINGERPRINT,))
+            cur.execute(f"SELECT COUNT(*), COUNT(*) FILTER (WHERE seed_fingerprint = %s) FROM {pg_table} WHERE tenant_id = %s;",
+                        (SEED_FINGERPRINT, current_tenant()))
             total, current = cur.fetchone()
     if total == 0:
         return "empty"
@@ -78,12 +80,16 @@ def seed_status(store: StoreConfig) -> dict[str, str]:
 
 
 def delete_store_records(table: str, store: StoreConfig) -> None:
+    tenant_id = current_tenant()
     if store.target == "pinecone":
-        drop_pinecone_namespace(table)
+        drop_pinecone_namespace(tenant_namespace(tenant_id, table))
         return
-    with build_pg_connection(register_vec=False, db_target=store.target) as conn:
+    with build_pg_connection(register_vec=False, db_target=store.target) as conn:     # admin connection: clears one tenant's rows only
         with conn.cursor() as cur:
-            cur.execute(f"DROP TABLE IF EXISTS {to_pg_table_name(table, store.schema_name)};")
+            pg_table = to_pg_table_name(table, store.schema_name)
+            cur.execute("SELECT to_regclass(%s);", (pg_table,))
+            if cur.fetchone()[0] is not None:
+                cur.execute(f"DELETE FROM {pg_table} WHERE tenant_id = %s;", (tenant_id,))
         conn.commit()
 
 
@@ -121,6 +127,7 @@ def store_seed_records(table: str, store: StoreConfig) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Seed kb_tickets, kb_documents and kb_sources from seed_data.py.")
+    parser.add_argument("--tenant", help="The tenant to seed (default: tenancy.default_tenant). Only that tenant's records are checked, cleared and written.")
     parser.add_argument("--db-target", choices=["docker", "aurora", "pinecone"],
                         help="Vector backend to seed (default: store.target in config/default.yaml, or $DB_TARGET).")
     mode = parser.add_mutually_exclusive_group()
@@ -129,9 +136,15 @@ def main() -> int:
     args = parser.parse_args()
     cfg = load_config(overrides=[f"store.target={args.db_target}"] if args.db_target else [])
     store = cfg.store
+    tenant = args.tenant or cfg.tenancy.default_tenant
 
     verify_target_available(store.target)
-    print(f"Seed data fingerprint {SEED_FINGERPRINT} | target {store.target}")
+    print(f"Seed data fingerprint {SEED_FINGERPRINT} | target {store.target} | tenant {tenant}")
+    with tenant_scope(tenant):
+        return seed_tenant(args, store)
+
+
+def seed_tenant(args, store: StoreConfig) -> int:
     needs_reset = False
     for table, state in seed_status(store).items():
         print(f"  {table}: {state}")

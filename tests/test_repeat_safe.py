@@ -74,7 +74,7 @@ class Rig:
 
 def test_killed_between_steps_the_run_repeats_no_finished_llm_call(monkeypatch):
     rig = Rig(monkeypatch)
-    run_id = rig.store.enqueue("incident", "incident-k1", {"symptom": SYMPTOM})
+    run_id = rig.store.enqueue("incident", "incident-k1", {"symptom": SYMPTOM}, "acme")
     rig.kill_before = "lookup_sources"           # the gate, ticket check and document check are done and saved; guidance has not started
     rig.kill_then_recover(run_id)
     done = rig.store.get(run_id)
@@ -86,7 +86,7 @@ def test_killed_between_steps_the_run_repeats_no_finished_llm_call(monkeypatch):
 
 def test_the_continued_run_leaves_one_answer_in_the_conversation(monkeypatch):
     rig = Rig(monkeypatch)
-    run_id = rig.store.enqueue("incident", "incident-k2", {"symptom": SYMPTOM})
+    run_id = rig.store.enqueue("incident", "incident-k2", {"symptom": SYMPTOM}, "acme")
     rig.kill_before = "lookup_sources"
     rig.kill_then_recover(run_id)
     messages = rig.graph.get_state({"configurable": {"thread_id": "incident-k2"}}).values["messages"]
@@ -96,7 +96,7 @@ def test_the_continued_run_leaves_one_answer_in_the_conversation(monkeypatch):
 def test_a_call_in_flight_when_the_worker_dies_is_repeated_once(monkeypatch):
     """The one repeat we cannot avoid: the call that was running when the process died never returned, so its result is lost."""
     rig = Rig(monkeypatch)
-    run_id = rig.store.enqueue("incident", "incident-k3", {"symptom": SYMPTOM})
+    run_id = rig.store.enqueue("incident", "incident-k3", {"symptom": SYMPTOM}, "acme")
     rig.kill_before = "guidance-after-call"
     rig.kill_then_recover(run_id)
     assert rig.store.get(run_id)["status"] == "done"
@@ -105,7 +105,7 @@ def test_a_call_in_flight_when_the_worker_dies_is_repeated_once(monkeypatch):
 
 def test_a_second_recovery_does_not_start_the_run_again(monkeypatch):
     rig = Rig(monkeypatch)
-    run_id = rig.store.enqueue("incident", "incident-k4", {"symptom": SYMPTOM})
+    run_id = rig.store.enqueue("incident", "incident-k4", {"symptom": SYMPTOM}, "acme")
     rig.kill_before = "lookup_sources"
     rig.kill_then_recover(run_id)
     assert rig.alive.watchdog() == {"requeued": [], "failed": []} and rig.alive.process_one() is False

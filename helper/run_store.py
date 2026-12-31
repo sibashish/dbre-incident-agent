@@ -12,10 +12,10 @@ from datetime import datetime, timedelta, timezone
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from helper.vector_database_helper_gemini import DbTarget, build_pg_connection
+from helper.vector_database_helper_gemini import LEGACY_TENANT, DbTarget, build_pg_connection
 
 STATUSES = ("queued", "running", "cancelled", "done", "failed")
-COLUMNS = ("run_id, thread_id, kind, status, payload, result, error, attempts, worker_id, "
+COLUMNS = ("run_id, tenant_id, thread_id, kind, status, payload, result, error, attempts, worker_id, "
            "created_at, started_at, finished_at, heartbeat_at, cancel_requested")
 
 
@@ -46,25 +46,30 @@ class PostgresRunStore:
                     finished_at TIMESTAMPTZ,
                     heartbeat_at TIMESTAMPTZ,
                     cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
-                    idempotency_key TEXT
+                    idempotency_key TEXT,
+                    tenant_id TEXT
                 );""")
             conn.execute(f"ALTER TABLE {self.table} ADD COLUMN IF NOT EXISTS idempotency_key TEXT;")   # tables made before A16
-            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {self.table.replace('.', '_')}_idem ON {self.table} (idempotency_key) "
+            conn.execute(f"ALTER TABLE {self.table} ADD COLUMN IF NOT EXISTS tenant_id TEXT;")         # and before A9
+            conn.execute(f"UPDATE {self.table} SET tenant_id = %s WHERE tenant_id IS NULL;", (LEGACY_TENANT,))
+            conn.execute(f"DROP INDEX IF EXISTS {self.table.replace('.', '_')}_idem;")
+            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {self.table.replace('.', '_')}_idem_tenant ON {self.table} (tenant_id, idempotency_key) "
                          f"WHERE idempotency_key IS NOT NULL;")
             conn.execute(f"CREATE INDEX IF NOT EXISTS {self.table.replace('.', '_')}_status_seq ON {self.table} (status, seq);")
             conn.commit()
 
-    def enqueue(self, kind: str, thread_id: str, payload: dict, idempotency_key: str | None = None) -> str:
-        """Queues a run and returns its id. With an `idempotency_key` that was used before, nothing is queued and the id of
-        the first run comes back: a client that retries a request it did not see the answer to does not start a second job."""
+    def enqueue(self, kind: str, thread_id: str, payload: dict, tenant_id: str, idempotency_key: str | None = None) -> str:
+        """Queues a run for a tenant and returns its id. With an `idempotency_key` that the tenant used before, nothing is
+        queued and the id of the first run comes back: a client that retries a request it did not see the answer to does not
+        start a second job."""
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"INSERT INTO {self.table} (run_id, thread_id, kind, payload, idempotency_key) VALUES (%s, %s, %s, %s, %s) "
-                            f"ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING run_id;",
-                            (run_id, thread_id, kind, Jsonb(payload), idempotency_key))
+                cur.execute(f"INSERT INTO {self.table} (run_id, thread_id, kind, payload, idempotency_key, tenant_id) VALUES (%s, %s, %s, %s, %s, %s) "
+                            f"ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING run_id;",
+                            (run_id, thread_id, kind, Jsonb(payload), idempotency_key, tenant_id))
                 if cur.fetchone() is None:
-                    cur.execute(f"SELECT run_id FROM {self.table} WHERE idempotency_key = %s;", (idempotency_key,))
+                    cur.execute(f"SELECT run_id FROM {self.table} WHERE idempotency_key = %s AND tenant_id = %s;", (idempotency_key, tenant_id))
                     run_id = cur.fetchone()[0]
             conn.commit()
         return run_id
@@ -181,14 +186,14 @@ class InMemoryRunStore:
     def setup(self) -> None:
         pass
 
-    def enqueue(self, kind: str, thread_id: str, payload: dict, idempotency_key: str | None = None) -> str:
+    def enqueue(self, kind: str, thread_id: str, payload: dict, tenant_id: str, idempotency_key: str | None = None) -> str:
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         with self._lock:
             if idempotency_key is not None:
                 for row in self.rows.values():
-                    if row.get("idempotency_key") == idempotency_key:
+                    if row.get("idempotency_key") == idempotency_key and row["tenant_id"] == tenant_id:
                         return row["run_id"]
-            self.rows[run_id] = {"run_id": run_id, "thread_id": thread_id, "kind": kind, "status": "queued", "payload": payload,
+            self.rows[run_id] = {"run_id": run_id, "tenant_id": tenant_id, "thread_id": thread_id, "kind": kind, "status": "queued", "payload": payload,
                                  "result": None, "error": None, "attempts": 0, "worker_id": None, "seq": next(self._seq),
                                  "created_at": _now(), "started_at": None, "finished_at": None, "heartbeat_at": None,
                                  "cancel_requested": False, "idempotency_key": idempotency_key}

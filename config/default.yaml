@@ -110,3 +110,6 @@ ingestion:                    # [storage] changing any of these needs `python -m
 
 secrets:                      # tokens and keys are read through secret_resolver.py: a setting or environment variable holds a reference (env:, file:, vault:, awssm:) or a plain value
   cache_ttl_seconds: 300      # Vault and Secrets Manager values are cached in memory this long; on a refusal the value is dropped and fetched once more
+
+tenancy:                      # every record, search, run and incident thread belongs to one tenant (design 3.5)
+  default_tenant: acme        # who the CLI, seed.py and the evals act as; the API takes the tenant from the API key (INCIDENT_API_KEYS)

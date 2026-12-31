@@ -37,10 +37,10 @@ def main() -> None:
 
     if args.reset:
         reset_source(to_pg_table_name(table, store.schema_name), to_pg_table_name(store.sources_table, store.schema_name),
-                     args.source, db_target=store.target)
-        reset_cursors(to_pg_table_name(cfg.control.sync_state_table, cfg.control.schema_name), args.source,
+                     args.source, args.tenant, db_target=store.target)
+        reset_cursors(to_pg_table_name(cfg.control.sync_state_table, cfg.control.schema_name), args.source, args.tenant,
                       db_target=resolve_control_target(store, cfg.control))
-        print(f"Dropped {store.schema_name}.{table} (with parents and sentences) and the {args.source} rows of {store.sources_table}")
+        print(f"Cleared tenant {args.tenant}'s rows of {store.schema_name}.{table} (with parents and sentences) and its {args.source} rows of {store.sources_table}")
     report = run_ingestion(connector(*credentials), tenant, store, table, cfg.ingestion, full=args.full, reconcile=args.reconcile, control=cfg.control)
     if report.mode == "locked":
         print(f"{args.source} -> {table}: another sync of this source is running; nothing done")

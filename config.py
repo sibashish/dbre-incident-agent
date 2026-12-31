@@ -135,6 +135,10 @@ class SecretsConfig(_Section):
     cache_ttl_seconds: int              # Vault and Secrets Manager values are kept in memory this long (secret_resolver.py)
 
 
+class TenancyConfig(_Section):
+    default_tenant: str = "acme"        # who the CLI, the seed script and the evals act as; the API takes the tenant from the API key
+
+
 class RunsConfig(_Section):
     poll_seconds: float = 1.0           # an idle worker asks the queue for work this often
     heartbeat_seconds: float = 10.0     # a worker reports it is alive, and sees a cancel request, this often while it runs
@@ -147,6 +151,7 @@ class AppConfig(_Section):
     store: StoreConfig
     control: ControlConfig = ControlConfig()
     runs: RunsConfig = RunsConfig()
+    tenancy: TenancyConfig = TenancyConfig()
     llm: LlmConfig
     retrieval: RetrievalConfig
     reranker: RerankerConfig
@@ -163,6 +168,7 @@ class AppConfig(_Section):
 ENV_OVERRIDES = {
     "DB_TARGET": "store.target",
     "DB_SCHEMA": "store.schema",
+    "TENANT_ID": "tenancy.default_tenant",                  # the tenant the CLI, seed.py and the evals act as
     "CONTROL_TARGET": "control.target",                     # store | docker | aurora
     "LLM_PROVIDER": "llm.provider",
     "ENGINE_FILTER": "retrieval.engine_filter.enabled",     # on | off

@@ -103,8 +103,8 @@ def reconcile_deleted(connector: SourceConnector, tenant: Tenant, store: StoreCo
                            f"the source ({len(at_source)} listed). Check the service account's access, then rerun with --full "
                            f"or raise ingestion.max_delete_fraction.")
     for doc_id in gone:
-        delete_document(doc_id, pg_table, db_target=store.target)
-    mark_sources(sources_table, gone, "deleted", db_target=store.target)
+        delete_document(doc_id, pg_table, tenant.tenant_id, db_target=store.target)
+    mark_sources(sources_table, gone, "deleted", tenant.tenant_id, db_target=store.target)
     return len(gone)
 
 
@@ -144,7 +144,7 @@ def _ingest(connector: SourceConnector, tenant: Tenant, store: StoreConfig, tabl
         fetched = connector.seed_full(tenant)
     docs = [doc for doc in fetched if not is_excluded(doc, cfg)]
     chunk_cfg = ChunkConfig(cfg.chunk_tokens, cfg.parent_tokens, cfg.ticket_tokens)
-    known = stored_hashes(pg_table, db_target=store.target)
+    known = stored_hashes(pg_table, tenant.tenant_id, db_target=store.target)
     changed = [doc for doc in docs if known.get(doc.doc_id) != doc.content_hash]
 
     chunk_count = 0
@@ -156,7 +156,7 @@ def _ingest(connector: SourceConnector, tenant: Tenant, store: StoreConfig, tabl
         chunked = chunk_document(doc, chunk_cfg)
         doc.metadata = store_metadata(doc)  # after chunking: the hash was computed from the source's own metadata
         chunk_count += store_document(doc, chunked, pg_table, dimensions=dimensions, db_target=store.target)
-        store_source_rows([source_row(doc)], sources_table, db_target=store.target)
+        store_source_rows([source_row(doc)], sources_table, tenant.tenant_id, db_target=store.target)
 
     newest = max((doc.updated_at for doc in fetched), default=None)
     if newest is not None:

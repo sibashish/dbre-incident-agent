@@ -101,9 +101,9 @@ def test_without_a_run_store_async_is_503_and_sync_still_works(monkeypatch):
 
 def test_one_thread_runs_one_at_a_time_in_order():
     store = InMemoryRunStore()
-    a = store.enqueue("message", "t1", {"text": "a"})
-    b = store.enqueue("message", "t1", {"text": "b"})
-    c = store.enqueue("message", "t2", {"text": "c"})
+    a = store.enqueue("message", "t1", {"text": "a"}, "acme")
+    b = store.enqueue("message", "t1", {"text": "b"}, "acme")
+    c = store.enqueue("message", "t2", {"text": "c"}, "acme")
     first, second = store.claim("w1"), store.claim("w2")
     assert (first["run_id"], second["run_id"]) == (a, c)       # b waits: t1 is busy
     assert store.claim("w3") is None
@@ -113,7 +113,7 @@ def test_one_thread_runs_one_at_a_time_in_order():
 
 def test_finish_only_applies_to_a_running_run():
     store = InMemoryRunStore()
-    run_id = store.enqueue("incident", "t1", {})
+    run_id = store.enqueue("incident", "t1", {}, "acme")
     assert store.finish(run_id, "done", result={}) is False     # still queued
     store.claim("w1")
     assert store.finish(run_id, "done", result={"ok": 1}) is True and store.get(run_id)["status"] == "done"
@@ -142,7 +142,7 @@ def pg_store():
 
 @needs_db
 def test_postgres_store_lifecycle(pg_store):
-    run_id = pg_store.enqueue("incident", "t1", {"symptom": "x"})
+    run_id = pg_store.enqueue("incident", "t1", {"symptom": "x"}, "acme")
     assert pg_store.get(run_id)["status"] == "queued"
     claimed = pg_store.claim("w1")
     assert claimed["run_id"] == run_id and claimed["status"] == "running" and claimed["attempts"] == 1 and claimed["worker_id"] == "w1"
@@ -153,7 +153,7 @@ def test_postgres_store_lifecycle(pg_store):
 
 @needs_db
 def test_postgres_store_hands_each_run_to_exactly_one_of_many_workers(pg_store):
-    ids = {pg_store.enqueue("message", f"thread-{i}", {"text": "x"}) for i in range(12)}
+    ids = {pg_store.enqueue("message", f"thread-{i}", {"text": "x"}, "acme") for i in range(12)}
     claimed, lock = [], threading.Lock()
 
     def work(name):
@@ -169,8 +169,8 @@ def test_postgres_store_hands_each_run_to_exactly_one_of_many_workers(pg_store):
 
 @needs_db
 def test_postgres_store_keeps_a_thread_to_one_run_at_a_time(pg_store):
-    first = pg_store.enqueue("message", "t1", {})
-    second = pg_store.enqueue("message", "t1", {})
+    first = pg_store.enqueue("message", "t1", {}, "acme")
+    second = pg_store.enqueue("message", "t1", {}, "acme")
     assert pg_store.claim("w1")["run_id"] == first
     assert pg_store.claim("w2") is None
     pg_store.finish(first, "done", result={})
@@ -179,24 +179,24 @@ def test_postgres_store_keeps_a_thread_to_one_run_at_a_time(pg_store):
 
 @needs_db
 def test_postgres_store_cancel_heartbeat_release_and_watchdog(pg_store):
-    queued = pg_store.enqueue("incident", "t1", {})
+    queued = pg_store.enqueue("incident", "t1", {}, "acme")
     assert pg_store.request_cancel(queued) == "cancelled" and pg_store.claim("w1") is None
 
-    running = pg_store.enqueue("incident", "t2", {})
+    running = pg_store.enqueue("incident", "t2", {}, "acme")
     pg_store.claim("w1")
     assert pg_store.heartbeat(running, "w1") == {"cancel_requested": False}
     assert pg_store.heartbeat(running, "w2") is None
     assert pg_store.request_cancel(running) == "running" and pg_store.heartbeat(running, "w1") == {"cancel_requested": True}
     assert pg_store.mark_cancelled(running, "w1") and pg_store.get(running)["status"] == "cancelled"
 
-    handed_back = pg_store.enqueue("incident", "t3", {})
+    handed_back = pg_store.enqueue("incident", "t3", {}, "acme")
     pg_store.claim("w1")
     assert pg_store.release(handed_back, "w1") and pg_store.get(handed_back)["attempts"] == 0
     assert pg_store.claim("w2")["run_id"] == handed_back
     assert pg_store.finish(handed_back, "done", result={}, worker_id="w1") is False    # w1 no longer owns it
     assert pg_store.finish(handed_back, "done", result={}, worker_id="w2") is True
 
-    lost, hopeless = pg_store.enqueue("incident", "t4", {}), pg_store.enqueue("incident", "t5", {})
+    lost, hopeless = pg_store.enqueue("incident", "t4", {}, "acme"), pg_store.enqueue("incident", "t5", {}, "acme")
     pg_store.claim("w1"), pg_store.claim("w1")
     with pg_store._connect() as conn:
         conn.execute(f"UPDATE {pg_store.table} SET heartbeat_at = now() - interval '5 minutes', attempts = CASE WHEN run_id = %s THEN 3 ELSE attempts END "
@@ -209,10 +209,10 @@ def test_postgres_store_cancel_heartbeat_release_and_watchdog(pg_store):
 
 @needs_db
 def test_postgres_store_returns_the_first_run_for_a_repeated_idempotency_key(pg_store):
-    first = pg_store.enqueue("incident", "t1", {"symptom": "a"}, idempotency_key="k1")
-    assert pg_store.enqueue("incident", "t9", {"symptom": "other"}, idempotency_key="k1") == first
-    other = pg_store.enqueue("incident", "t2", {}, idempotency_key="k2")
-    no_key_a, no_key_b = pg_store.enqueue("incident", "t3", {}), pg_store.enqueue("incident", "t4", {})
+    first = pg_store.enqueue("incident", "t1", {"symptom": "a"}, "acme", idempotency_key="k1")
+    assert pg_store.enqueue("incident", "t9", {"symptom": "other"}, "acme", idempotency_key="k1") == first
+    other = pg_store.enqueue("incident", "t2", {}, "acme", idempotency_key="k2")
+    no_key_a, no_key_b = pg_store.enqueue("incident", "t3", {}, "acme"), pg_store.enqueue("incident", "t4", {}, "acme")
     assert len({first, other, no_key_a, no_key_b}) == 4
     with pg_store._connect() as conn:
         assert conn.execute(f"SELECT count(*) FROM {pg_store.table}").fetchone()[0] == 4

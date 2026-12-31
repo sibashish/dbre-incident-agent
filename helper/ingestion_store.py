@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 
 from chunking.strategies import ChunkedDocument
 from helper.gemini_helper import embed_text
-from helper.vector_database_helper_gemini import DbTarget, build_pg_connection, create_vector_table
+from helper.vector_database_helper_gemini import DbTarget, build_pg_connection, create_vector_table, ensure_app_role, secure_table
 from sources.base import SourceDocument
 
 logger = logging.getLogger("ingestion_store")
@@ -69,6 +69,9 @@ def create_ingestion_tables(table_name: str, dimensions: int = 768, db_target: D
                 );
                 """
             )
+            ensure_app_role(conn)
+            for table in (table_name, parents_table(table_name), sentences_table(table_name)):
+                secure_table(conn, table)
         conn.commit()
 
 
@@ -81,7 +84,7 @@ def store_document(doc: SourceDocument, chunked: ChunkedDocument, table_name: st
     metadata = {**doc.metadata, "doc_id": doc.doc_id, "url": doc.url, "source_system": doc.source, "lifecycle": doc.lifecycle}
     parent_spans = {p.chunk_id: p for p in parents}
     leaf_counts = Counter(chunk.parent_id for chunk in searchable if chunk.parent_id)
-    with build_pg_connection(db_target=db_target) as conn:
+    with build_pg_connection(db_target=db_target, tenant_id=doc.tenant_id) as conn:
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
                 cur.execute(f"DELETE FROM {table} WHERE doc_id = %s;", (doc.doc_id,))
@@ -182,9 +185,9 @@ def write_cursor(table_name: str, tenant_id: str, source: str, scope: str, curso
         conn.commit()
 
 
-def delete_document(doc_id: str, table_name: str, db_target: DbTarget | None = None) -> None:
+def delete_document(doc_id: str, table_name: str, tenant_id: str, db_target: DbTarget | None = None) -> None:
     """Removes every row of one document (tombstone: deleted at the source)."""
-    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+    with build_pg_connection(register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
                 cur.execute(f"DELETE FROM {table} WHERE doc_id = %s;", (doc_id,))
@@ -193,40 +196,43 @@ def delete_document(doc_id: str, table_name: str, db_target: DbTarget | None = N
 
 def source_doc_ids(sources_table: str, tenant_id: str, source: str, db_target: DbTarget | None = None) -> set[str]:
     """doc_ids of one tenant's source that are in kb_sources and not already tombstoned."""
-    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+    with build_pg_connection(register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT doc_id FROM {sources_table} WHERE source_system = %s AND doc_id LIKE %s "
-                        f"AND lifecycle IS DISTINCT FROM 'deleted';", (source, f"{tenant_id}:{source}:%"))
+            cur.execute(f"SELECT doc_id FROM {sources_table} WHERE source_system = %s AND tenant_id = %s AND doc_id LIKE %s "
+                        f"AND lifecycle IS DISTINCT FROM 'deleted';", (source, tenant_id, f"{tenant_id}:{source}:%"))
             return {row[0] for row in cur.fetchall()}
 
 
-def mark_sources(sources_table: str, doc_ids: list[str], lifecycle: str, db_target: DbTarget | None = None) -> None:
-    """Sets the lifecycle of kb_sources rows: a "deleted" row is the tombstone (the record is gone from the store)."""
-    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+def mark_sources(sources_table: str, doc_ids: list[str], lifecycle: str, tenant_id: str, db_target: DbTarget | None = None) -> None:
+    """Sets the lifecycle of one tenant's kb_sources rows: a "deleted" row is the tombstone (the record is gone from the store)."""
+    with build_pg_connection(register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
             cur.execute(f"UPDATE {sources_table} SET lifecycle = %s WHERE doc_id = ANY(%s);", (lifecycle, doc_ids))
         conn.commit()
 
 
-def reset_source(table_name: str, sources_table: str, source_system: str, db_target: DbTarget | None = None) -> None:
-    """Drops the table with its parents and sentences and removes that source's rows from kb_sources."""
+def reset_source(table_name: str, sources_table: str, source_system: str, tenant_id: str, db_target: DbTarget | None = None) -> None:
+    """Clears one tenant's rows in the table, its parents and sentences (v1 seed rows included), and that source's rows of
+    the tenant in kb_sources. Other tenants' rows are untouched. An admin connection, so it works whatever the policies say."""
     with build_pg_connection(register_vec=False, db_target=db_target) as conn:
         with conn.cursor() as cur:
             for table in (table_name, parents_table(table_name), sentences_table(table_name)):
-                cur.execute(f"DROP TABLE IF EXISTS {table};")
+                cur.execute("SELECT to_regclass(%s);", (table,))
+                if cur.fetchone()[0] is not None:
+                    cur.execute(f"DELETE FROM {table} WHERE tenant_id = %s;", (tenant_id,))
             cur.execute("SELECT to_regclass(%s);", (sources_table,))
             if cur.fetchone()[0] is not None:
-                cur.execute(f"DELETE FROM {sources_table} WHERE source_system = %s;", (source_system,))
+                cur.execute(f"DELETE FROM {sources_table} WHERE source_system = %s AND tenant_id = %s;", (source_system, tenant_id))
         conn.commit()
 
 
-def reset_cursors(sync_state_table: str, source_system: str, db_target: DbTarget | None = None) -> None:
-    """Removes that source's sync cursors (the control database), so the next sync is a full load."""
+def reset_cursors(sync_state_table: str, source_system: str, tenant_id: str, db_target: DbTarget | None = None) -> None:
+    """Removes that tenant's cursors for the source (the control database), so the next sync is a full load."""
     with build_pg_connection(register_vec=False, db_target=db_target) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass(%s);", (sync_state_table,))
             if cur.fetchone()[0] is not None:
-                cur.execute(f"DELETE FROM {sync_state_table} WHERE source = %s;", (source_system,))
+                cur.execute(f"DELETE FROM {sync_state_table} WHERE source = %s AND tenant_id = %s;", (source_system, tenant_id))
         conn.commit()
 
 
@@ -242,31 +248,31 @@ def ingest_fingerprint(sources_table: str, db_target: DbTarget | None = None) ->
     return hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:12], len(rows)
 
 
-def stored_hashes(table_name: str, db_target: DbTarget | None = None) -> dict[str, str]:
-    """doc_id -> content_hash of every ingested document in the table; v1 seed rows (no doc_id) are left out."""
-    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+def stored_hashes(table_name: str, tenant_id: str, db_target: DbTarget | None = None) -> dict[str, str]:
+    """doc_id -> content_hash of every ingested document of this tenant in the table; v1 seed rows (no doc_id) are left out."""
+    with build_pg_connection(register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT DISTINCT doc_id, content_hash FROM {table_name} WHERE doc_id IS NOT NULL;")
+            cur.execute(f"SELECT DISTINCT doc_id, content_hash FROM {table_name} WHERE doc_id IS NOT NULL AND tenant_id = %s;", (tenant_id,))
             return {doc_id: content_hash for doc_id, content_hash in cur.fetchall()}
 
 
-def fetch_sentences(doc_id: str, first: int, last: int, table_name: str,
+def fetch_sentences(doc_id: str, first: int, last: int, table_name: str, tenant_id: str,
                     db_target: DbTarget | None = None) -> list[str]:
-    """Sentences first..last (inclusive) of one document, in order: the sentence window."""
-    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+    """Sentences first..last (inclusive) of one of the tenant's documents, in order: the sentence window."""
+    with build_pg_connection(register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT content FROM {sentences_table(table_name)} "
-                f"WHERE doc_id = %s AND sentence_index BETWEEN %s AND %s ORDER BY sentence_index;",
-                (doc_id, first, last),
+                f"WHERE doc_id = %s AND tenant_id = %s AND sentence_index BETWEEN %s AND %s ORDER BY sentence_index;",
+                (doc_id, tenant_id, first, last),
             )
             return [row[0] for row in cur.fetchall()]
 
 
-def fetch_parent(parent_id: str, table_name: str, db_target: DbTarget | None = None) -> str | None:
-    """Text of one parent chunk: the auto-merge replacement for its matched leaves."""
-    with build_pg_connection(register_vec=False, db_target=db_target) as conn:
+def fetch_parent(parent_id: str, table_name: str, tenant_id: str, db_target: DbTarget | None = None) -> str | None:
+    """Text of one parent chunk of this tenant: the auto-merge replacement for its matched leaves."""
+    with build_pg_connection(register_vec=False, db_target=db_target, tenant_id=tenant_id) as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT content FROM {parents_table(table_name)} WHERE chunk_id = %s;", (parent_id,))
+            cur.execute(f"SELECT content FROM {parents_table(table_name)} WHERE chunk_id = %s AND tenant_id = %s;", (parent_id, tenant_id))
             row = cur.fetchone()
             return row[0] if row else None

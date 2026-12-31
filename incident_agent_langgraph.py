@@ -23,6 +23,7 @@ from langgraph.runtime import RunControl
 from langgraph.types import Command, Send, interrupt
 
 from config import AppConfig, load_config
+from tenancy import current_tenant, tenant_scope
 from dbre.engines import VERSION_QUESTIONS
 from dbre.inventory import load_inventory
 from addendum import compose_addendum, compose_addendum_page, to_addendum_row
@@ -87,6 +88,7 @@ def merge_hits(current: dict[str, list[dict]], new: dict[str, list[dict]]) -> di
 
 class IncidentState(TypedDict, total=False):
     """What flows between the nodes; each node returns only the keys it sets."""
+    tenant_id: str                                      # whose incident this is; every search and every later run on the thread uses it
     symptom: str
     engine: str | None
     engine_version: str | None                          # from the symptom, the inventory or the engineer's answer; None = unknown
@@ -519,6 +521,9 @@ def invoke_graph(graph, graph_input, thread_id: str):
     """graph.invoke on the thread, stoppable between steps by the current run_control (raises GraphDrained). The run's id
     goes into the checkpoint metadata, so a later attempt can tell which run left steps pending."""
     config = {"configurable": {"thread_id": thread_id}, "metadata": {"run_id": run_label.get()}}
+    owner = graph.get_state({"configurable": {"thread_id": thread_id}}).values.get("tenant_id") if graph.checkpointer else None
+    if owner is not None and owner != current_tenant():
+        raise PermissionError(f"Thread {thread_id} belongs to another tenant.")   # callers answer 404: never confirm the thread exists
     return graph.invoke(graph_input, config=config, control=run_control.get())
 
 
@@ -537,7 +542,7 @@ def continue_incident(graph, thread_id: str) -> IncidentState:
 def run_incident(symptom: str, cfg: AppConfig, graph=None, thread_id: str = "incident-1") -> IncidentState:
     """One incident through the graph (Sections 1 and 2). Pass a graph built with a checkpointer to ask follow-ups later."""
     graph = graph or build_incident_graph(cfg)
-    return invoke_graph(graph, {"symptom": symptom}, thread_id)
+    return invoke_graph(graph, {"symptom": symptom, "tenant_id": current_tenant()}, thread_id)
 
 
 def pending_question(state: dict) -> dict | None:
@@ -752,7 +757,8 @@ def main(argv: list[str] | None = None) -> None:
           f"Reranker: {reranker_state} | Follow-ups: {cfg.conversation.followup_mode} | Checkpointer: {cfg.conversation.checkpointer}")
     verify_stores_ready(store=cfg.store)
     graph = build_incident_graph(cfg, checkpointer=build_checkpointer(cfg))
-    run_shell(cfg, graph, first_symptom=" ".join(args.symptom).strip() or None, resume_thread=args.resume)
+    with tenant_scope(cfg.tenancy.default_tenant):
+        run_shell(cfg, graph, first_symptom=" ".join(args.symptom).strip() or None, resume_thread=args.resume)
 
 
 if __name__ == "__main__":

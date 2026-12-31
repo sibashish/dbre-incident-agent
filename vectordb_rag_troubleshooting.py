@@ -7,6 +7,7 @@ from langchain.chat_models import init_chat_model
 from langsmith import traceable
 from helper.claude_helper import call_claude_web_search
 from config import AppConfig, StoreConfig, load_config
+from tenancy import current_tenant, tenant_namespace
 from dbre.gate import (  # noqa: F401  (re-exported: callers and tests import these from here)
     GATE_SYSTEM_INSTRUCTION,
     GUIDANCE_SYSTEM_INSTRUCTION,
@@ -79,14 +80,16 @@ def to_pg_table_name(table_name: str, schema_name: str) -> str:
 
 def create_store(table_name: str, store: StoreConfig, dimensions: int = 768) -> None:
     if store.target == "pinecone":
-        create_pinecone_store(table_name=table_name, dimensions=dimensions)
+        create_pinecone_store(table_name=tenant_namespace(current_tenant(), table_name), dimensions=dimensions)
     else:
         create_vector_table(table_name=to_pg_table_name(table_name, store.schema_name), dimensions=dimensions, db_target=store.target)
 
 
 def query_store_count(table_name: str, store: StoreConfig) -> int:
+    """Records of the tenant in scope (an admin count, so it does not depend on row-level security)."""
+    tenant_id = current_tenant()
     if store.target == "pinecone":
-        return query_pinecone_count(table_name=table_name)
+        return query_pinecone_count(table_name=tenant_namespace(tenant_id, table_name))
     with build_pg_connection(register_vec=False, db_target=store.target) as conn:
         with conn.cursor() as cur:
             pg_table = to_pg_table_name(table_name, store.schema_name)
@@ -94,7 +97,7 @@ def query_store_count(table_name: str, store: StoreConfig) -> int:
             reg = cur.fetchone()
             if reg is None or reg[0] is None:
                 return 0
-            cur.execute(f"SELECT COUNT(*) FROM {pg_table};")
+            cur.execute(f"SELECT COUNT(*) FROM {pg_table} WHERE tenant_id = %s;", (tenant_id,))
             row = cur.fetchone()
             return int(row[0]) if row else 0
 
@@ -107,14 +110,16 @@ def create_sources_store(store: StoreConfig) -> None:
 
 def store_sources(rows: list[dict], store: StoreConfig) -> None:
     if store.target != "pinecone":
-        store_source_rows(rows, table_name=to_pg_table_name(store.sources_table, store.schema_name), db_target=store.target)
+        store_source_rows(rows, table_name=to_pg_table_name(store.sources_table, store.schema_name),
+                          tenant_id=current_tenant(), db_target=store.target)
 
 
 def query_sources(doc_ids: list[str], store: StoreConfig) -> list[dict]:
     """kb_sources rows for these records; empty with Pinecone (no registry there yet)."""
     if store.target == "pinecone":
         return []
-    return query_source_rows(doc_ids, table_name=to_pg_table_name(store.sources_table, store.schema_name), db_target=store.target)
+    return query_source_rows(doc_ids, table_name=to_pg_table_name(store.sources_table, store.schema_name),
+                             tenant_id=current_tenant(), db_target=store.target)
 
 
 def store_record(
@@ -125,10 +130,12 @@ def store_record(
     table_name: str,
     store: StoreConfig,
 ) -> None:
+    tenant_id = current_tenant()
     if store.target == "pinecone":
-        store_pinecone_record(title, content, category, metadata, table_name=table_name)
+        store_pinecone_record(title, content, category, metadata, table_name=tenant_namespace(tenant_id, table_name))
     else:
-        store_pg_record(title, content, category, metadata, table_name=to_pg_table_name(table_name, store.schema_name), db_target=store.target)
+        store_pg_record(title, content, category, metadata, table_name=to_pg_table_name(table_name, store.schema_name),
+                        db_target=store.target, tenant_id=tenant_id)
 
 
 def query_vector_db(
@@ -141,10 +148,11 @@ def query_vector_db(
 ) -> list[dict]:
     if store.target == "pinecone":
         effective_mode = "dense" if search_type in ("dense", "sparse", "hybrid") else search_type
-        return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=table_name)
+        return query_pinecone(query_text, search_type=effective_mode, top_k=top_k, table_name=tenant_namespace(current_tenant(), table_name))
     return query_pg_vectors(
         query_text, search_type=search_type, top_k=top_k,
         table_name=to_pg_table_name(table_name, store.schema_name), db_target=store.target, category_filter=category,
+        tenant_id=current_tenant(),
     )
 
 
@@ -210,6 +218,7 @@ def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine
     """One table: vector search, engine filter, and the cross-encoder rerank if the source asks for it
     (the playbooks keep vector order: the reranker ranked them worse than vector search on the golden set)."""
     rerank_on = source.rerank and is_reranker_enabled(cfg.reranker.enabled)
+    tenant_id = current_tenant()    # read here, in the calling thread, and passed on explicitly
     hits = query_candidates(
         symptom,
         table_name=source.table,
@@ -227,7 +236,7 @@ def search_one_source(cfg: AppConfig, source: SearchSource, symptom: str, engine
     if source.chunked and cfg.store.target != "pinecone":
         pg_table = to_pg_table_name(source.table, cfg.store.schema_name)
         hits = build_context(hits, cfg.retrieval.context,
-                             lambda doc_id, first, last: fetch_sentences(doc_id, first, last, pg_table, cfg.store.target),
+                             lambda doc_id, first, last: fetch_sentences(doc_id, first, last, pg_table, tenant_id, cfg.store.target),
                              top_k=source.top_k)
     return hits[:source.top_k]
 
