@@ -40,6 +40,8 @@ from incident_runs import (
     to_incident_response,
 )
 from incident_agent_langgraph import build_incident_graph
+from live_check import build_live_check
+from incident_runs import queue_reingest
 from secret_resolver import env_secret
 from tenancy import tenant_scope
 from vectordb_rag_troubleshooting import verify_stores_ready, verify_target_available
@@ -74,7 +76,8 @@ def create_app(cfg: AppConfig | None = None, graph=None, run_store=None) -> Fast
         if graph is None:
             verify_target_available(app.state.cfg.store.target)
             verify_stores_ready(store=app.state.cfg.store)
-            app.state.graph = build_incident_graph(app.state.cfg, checkpointer=build_checkpointer(app.state.cfg))
+            app.state.graph = build_incident_graph(app.state.cfg, checkpointer=build_checkpointer(app.state.cfg),
+                                                   live=build_live_check(on_newer=queue_reingest(lambda: app.state.run_store)))
         else:
             app.state.graph = graph
         app.state.run_store = run_store

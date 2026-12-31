@@ -130,13 +130,16 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     from helper.checkpoint_helper import build_checkpointer
     from incident_agent_langgraph import build_incident_graph
+    from incident_runs import queue_reingest
+    from live_check import build_live_check
     from vectordb_rag_troubleshooting import verify_stores_ready, verify_target_available
 
     cfg = default_config()
     verify_target_available(cfg.store.target)
     verify_stores_ready(store=cfg.store)
-    graph = build_incident_graph(cfg, checkpointer=build_checkpointer(cfg))
-    worker = Worker(build_run_store(cfg), cfg, graph, f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}")
+    store = build_run_store(cfg)
+    graph = build_incident_graph(cfg, checkpointer=build_checkpointer(cfg), live=build_live_check(on_newer=queue_reingest(lambda: store)))
+    worker = Worker(store, cfg, graph, f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}")
     signal.signal(signal.SIGTERM, lambda *_: worker.stop())
     signal.signal(signal.SIGINT, lambda *_: worker.stop())
     logger.info("worker %s started", worker.worker_id)

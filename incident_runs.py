@@ -1,6 +1,7 @@
 """What one request does, shared by the API (answers at once) and the worker (runs it from the queue): the request
 models, the checks that turn a bad request into a 404 or 409, and the call into the incident graph."""
 import uuid
+from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field
 
@@ -128,6 +129,32 @@ def send_message(text: str, cfg: AppConfig, graph, thread_id: str) -> MessageRes
     return MessageResponse(thread_id=thread_id, reply=output or "")
 
 
+def queue_reingest(get_store):
+    """A LiveCheck `on_newer` that queues a `reingest` run for the tenant in scope. `get_store` is called at the time, because
+    the run store is built after the graph. With no run store (no control database) nothing is queued: the next scheduled
+    sync picks the change up. One run per record and hour."""
+    def queue(source: str, scope: str, doc_id: str) -> None:
+        store = get_store()
+        if store is None:
+            return
+        hour = datetime.now(timezone.utc).strftime("%Y%m%d%H")
+        store.enqueue("reingest", f"reingest:{source}:{scope}", {"source": source, "scope": scope, "doc_id": doc_id},
+                      tenant_id=current_tenant(), idempotency_key=f"reingest:{doc_id}:{hour}")
+    return queue
+
+
+def run_reingest(payload: dict, cfg: AppConfig) -> dict:
+    """The queued re-ingest: an incremental sync of the record's project or space, which the changed record is part of."""
+    from ingestion import run_ingestion
+    from live_check import build_connector
+    from sources.base import Tenant
+    source = payload["source"]
+    connector = build_connector(source, payload["scope"])
+    table = cfg.store.tickets_table if source == "jira" else cfg.store.documents_table
+    report = run_ingestion(connector, Tenant(current_tenant(), connector.base_url), cfg.store, table, cfg.ingestion, control=cfg.control)
+    return {"source": source, "mode": report.mode, "fetched": report.fetched, "ingested": report.ingested}
+
+
 def execute_run(run: dict, cfg: AppConfig, graph) -> dict:
     """Runs one claimed run (the row of the run store) and returns the response body as a plain dict. Raises RunError."""
     with tenant_scope(run["tenant_id"]):
@@ -136,6 +163,8 @@ def execute_run(run: dict, cfg: AppConfig, graph) -> dict:
 
 def _execute(run: dict, cfg: AppConfig, graph) -> dict:
     kind, thread_id, payload = run["kind"], run["thread_id"], run["payload"]
+    if kind == "reingest":
+        return run_reingest(payload, cfg)
     if kind in ("incident", "version", "message") and has_pending_steps(graph, thread_id, run["run_id"]):
         # an earlier attempt stopped part-way (its worker died or shut down): carry on from the checkpoint, don't start over
         state = continue_incident(graph, thread_id)

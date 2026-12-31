@@ -115,14 +115,11 @@ def check_ticket(record: dict, symptom: str, engine: str | None, version: str | 
     return result.model_copy(update={"verdict": verdict, "evidence": evidence, "notes": rank_notes(notes)})
 
 
-def refresh_record(record: dict) -> dict:
-    """The seam for a live lookup (build tracker A6b): today the stored copy, later Jira's current status and comments."""
-    return record
-
-
-def compose_ticket_check(ticket_id: str, check: TicketCheck) -> str:
-    lines = [f"\nTicket check for {ticket_id}: {check.verdict.replace('_', ' ')} (from the ticket's comments, not its status field)",
-             f"  Problem: {check.problem}"]
+def compose_ticket_check(ticket_id: str, check: TicketCheck, live: str = "") -> str:
+    lines = [f"\nTicket check for {ticket_id}: {check.verdict.replace('_', ' ')} (from the ticket's comments, not its status field)"]
+    if live:
+        lines.append(f"  {live}")
+    lines.append(f"  Problem: {check.problem}")
     if check.shown_resolution():
         lines.append(f"  Resolution: {check.shown_resolution()}")
     else:

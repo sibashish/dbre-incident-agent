@@ -111,6 +111,10 @@ class ConfluenceConnector:
                     yield self.to_document(tenant, page)
             path, params = data.get("_links", {}).get("next"), None
 
+    def fetch_one(self, tenant: Tenant, page_id: str) -> SourceDocument:
+        """The current state of one page (a live point check, build tracker A6b); raises on a network or HTTP error."""
+        return self.to_document(tenant, self._get(f"/wiki/api/v2/pages/{page_id}", {"body-format": "storage"}))
+
     def to_document(self, tenant: Tenant, page: dict) -> SourceDocument:
         labels = sorted(label["name"] for label in self._get(f"/wiki/api/v2/pages/{page['id']}/labels")["results"])
         comments = self._get(f"/wiki/api/v2/pages/{page['id']}/footer-comments", {"body-format": "storage"})["results"]

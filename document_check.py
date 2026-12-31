@@ -112,8 +112,10 @@ def check_document(record: dict, symptom: str, engine: str | None, version: str 
     return DocumentCheck(verdict=verdict, steps_that_hold=holds, flagged_steps=flagged, notes=rank_notes(notes))
 
 
-def compose_document_check(page_id: str, check: DocumentCheck) -> str:
+def compose_document_check(page_id: str, check: DocumentCheck, live: str = "") -> str:
     lines = [f"\nDocument check for {page_id}: {check.verdict.replace('_', ' ')} (the page is shown as stored; it was not edited)"]
+    if live:
+        lines.append(f"  {live}")
     for step in check.flagged_steps:
         corrected = f" -> on your version: {step.corrected}" if step.corrected else ""
         lines.append(f"  FLAGGED: {step.original}{corrected} ({step.reason})")

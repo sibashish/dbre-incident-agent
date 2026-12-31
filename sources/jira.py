@@ -149,6 +149,14 @@ class JiraConnector:
                       "components": sorted(c["name"] for c in fields.get("components", [])),
                       "created": fields["created"]})
 
+    def fetch_one(self, tenant: Tenant, key: str) -> SourceDocument:
+        """The current state of one issue (a live point check, build tracker A6b); raises on a network or HTTP error."""
+        fields = FIELDS + ([self.root_cause_field_id()] if self.root_cause_field_id() else [])
+        response = self.session.get(f"{self.base_url}/rest/api/3/issue/{key}", auth=self.auth,
+                                    params={"fields": ",".join(fields)}, timeout=20)
+        response.raise_for_status()
+        return self.to_document(tenant, response.json())
+
     def jql_time(self, since: Cursor) -> str:
         """JQL reads "yyyy-MM-dd HH:mm" in the timezone of the user whose token we use, not in UTC, so the cursor is
         converted. Reading it from the account avoids a silent gap of hours when the account is not on UTC."""

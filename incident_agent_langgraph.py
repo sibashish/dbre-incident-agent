@@ -33,7 +33,8 @@ from helper.checkpoint_helper import build_checkpointer
 from helper.claude_helper import call_claude_web_search
 from helper.llm import call_llm
 from helper.reranker_helper import is_reranker_enabled, is_reranker_installed
-from ticket_check import check_ticket as run_ticket_check, compose_ticket_check, refresh_record
+from live_check import LiveCheck, live_line
+from ticket_check import check_ticket as run_ticket_check, compose_ticket_check
 from vectordb_rag_troubleshooting import (
     GUIDANCE_SYSTEM_INSTRUCTION,
     VERSION_AMBIGUOUS,
@@ -95,8 +96,10 @@ class IncidentState(TypedDict, total=False):
     cluster: str | None                                 # the inventory cluster the symptom names, if exactly one
     ticket_check: TicketCheck                           # the check of the top approved ticket (absent when skipped or failed)
     ticket_check_id: str                                # that ticket's key
+    ticket_live: str                                    # which copy of the ticket the check read (live_check.live_line), "" without a live lookup
     document_check: DocumentCheck                       # the check of the approved playbook (absent when skipped or failed)
     document_check_id: str                              # that playbook's standard_id
+    document_live: str                                  # which copy of the playbook the check read
     addendum: list[dict]                                # approved records that were not checked, one row each (addendum.py)
     addendum_shown: int                                 # how many of those rows /more has already shown
     source: SearchSource                               # input of one search_source branch (set by Send)
@@ -234,14 +237,18 @@ def build_followup_tools(cfg: AppConfig) -> list:
 
 
 def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: list[SearchSource] | None = None,
-                         checkpointer=None):
+                         checkpointer=None, live: LiveCheck | None = None):
     """Wires the nodes and edges; cfg is captured by each node so the state stays small.
 
     with_guidance=False makes the guidance node a no-op, so the evals (which score retrieval and the gate only)
     finish every run normally without spending an LLM call per case.
     sources defaults to search_sources(cfg); tests pass more to show that the graph does not change.
-    checkpointer keeps one incident per thread_id between runs; follow-ups need it (the evals run without one)."""
+    checkpointer keeps one incident per thread_id between runs; follow-ups need it (the evals run without one).
+    live looks the approved records up at Jira and Confluence before the checks (A6b); used only when checks.live_check is on."""
     sources = search_sources(cfg) if sources is None else sources
+
+    def refresh_record(record: dict) -> dict:
+        return live.refresh(record) if live and cfg.checks.live_check else record
 
     def route_start(state: IncidentState) -> Literal["plan", "no_incident", "followup", "ask"]:
         """A first run carries a symptom; every later run on the same thread carries a question."""
@@ -326,7 +333,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         except Exception as error:   # noqa: BLE001 (a provider error, a refusal or a bad schema must not stop the incident)
             logging.warning("ticket check failed for %s: %s", record["metadata"].get("jira_ref"), error)
             return {}
-        return {"ticket_check": check, "ticket_check_id": record["metadata"].get("jira_ref", "N/A")}
+        return {"ticket_check": check, "ticket_check_id": record["metadata"].get("jira_ref", "N/A"), "ticket_live": live_line(record)}
 
     def check_top_document(state: IncidentState) -> IncidentState:
         """Design 8a step 5: does the approved playbook apply to the engineer's version? One LLM call unless `applies_to`
@@ -343,7 +350,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         except Exception as error:   # noqa: BLE001 (a provider error, a refusal or a bad schema must not stop the incident)
             logging.warning("document check failed for %s: %s", record["metadata"].get("standard_id"), error)
             return {}
-        return {"document_check": check, "document_check_id": record["metadata"].get("standard_id", "N/A")}
+        return {"document_check": check, "document_check_id": record["metadata"].get("standard_id", "N/A"), "document_live": live_line(record)}
 
     def references(state: IncidentState) -> IncidentState:
         """Section 1: only what the gate picked from the retrieved candidates, shown as stored; the ticket check
@@ -360,9 +367,9 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
             stale_after_days=cfg.display.stale_after_days,
         )
         if state.get("ticket_check"):
-            text += "\n" + compose_ticket_check(state["ticket_check_id"], state["ticket_check"])
+            text += "\n" + compose_ticket_check(state["ticket_check_id"], state["ticket_check"], state.get("ticket_live", ""))
         if state.get("document_check"):
-            text += "\n" + compose_document_check(state["document_check_id"], state["document_check"])
+            text += "\n" + compose_document_check(state["document_check_id"], state["document_check"], state.get("document_live", ""))
         text += compose_addendum(rows, 0, cfg.display.page_size)
         return {"references": text, "addendum": rows, "addendum_shown": min(len(rows), cfg.display.page_size)}
 

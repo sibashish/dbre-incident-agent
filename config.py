@@ -115,6 +115,7 @@ class ChecksConfig(_Section):
     ask_version: bool                   # ask the engineer for the database version when the symptom has none (needs a checkpointer)
     ticket_check: bool                  # one LLM call on the top approved ticket: verdict from its comments, notes (design 8a)
     document_check: bool                # one LLM call on the approved playbook: does it apply to the engineer's version (design 8a)
+    live_check: bool                    # before the checks, fetch the approved records' current state from Jira and Confluence (A6b)
     inventory_file: str | None          # cluster inventory YAML; a missing file or null turns the lookup off
 
 
