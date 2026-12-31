@@ -30,7 +30,10 @@ GOLDEN_FILE = EVAL_DIR / "triage_golden.json"
 RESULTS_DIR = EVAL_DIR / "results"
 DB_TARGET = os.getenv("EVAL_DB_TARGET", "docker")
 # Settings for the whole run: config/default.yaml + environment overrides (LLM_PROVIDER, RERANKER, GATE_IMPL, ...)
-CFG = load_config(overrides=[f"store.target={DB_TARGET}"])
+# EVAL_STRATEGIES=none|sentence_window|auto_merge|auto_merge+sentence_window runs one cell of the context strategy matrix (own results file)
+STRATEGIES = os.getenv("EVAL_STRATEGIES", "")
+CFG = load_config(overrides=[f"store.target={DB_TARGET}",
+                             *([f"retrieval.context.strategies={[] if STRATEGIES == 'none' else STRATEGIES.split('+')}".replace("'", "")] if STRATEGIES else [])])
 LLM_PROVIDER = CFG.llm.provider
 BASE_RUN_NAME = DB_TARGET if LLM_PROVIDER == "gemini" else f"{DB_TARGET}-{LLM_PROVIDER}"
 # The reranker is on by default; runs without it get their own results file, compared with the default baseline
@@ -42,6 +45,8 @@ if GATE_IMPL != "hand":   # own results file, still compared against the hand-bu
 RUNNER = os.getenv("EVAL_RUNNER", "hand")
 if RUNNER == "graph":
     RUN_NAME = f"{RUN_NAME}-graph"
+if STRATEGIES:
+    RUN_NAME = f"{RUN_NAME}-ctx-{STRATEGIES.replace('+', '-')}"
 RERANKER = to_reranker_label(CFG.reranker.enabled, CFG.reranker.model, CFG.reranker.revision)
 # Pin Gemini to one model so rate-limit fallbacks can't silently change what a run measures.
 # flash-lite is the model that answered the committed Gemini baselines; override with GEMINI_MODEL.

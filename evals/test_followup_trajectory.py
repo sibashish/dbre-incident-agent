@@ -9,6 +9,7 @@ Needs ANTHROPIC_API_KEY (the agent is a Claude tool-calling model); about 10 que
 import functools
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,14 +19,17 @@ from config import load_config
 from evals.followup_trajectory import compute_followup_metrics, extract_trajectory, judge_hedge, score_case
 from incident_agent_langgraph import build_incident_graph, run_followup, run_incident
 from langgraph.checkpoint.memory import MemorySaver
-from seed import seed_status
-from seed_data import SEED_FINGERPRINT
+from helper.ingestion_store import ingest_fingerprint
+from helper.vector_database_helper_gemini import build_pg_connection
+from tenancy import current_tenant
+from vectordb_rag_troubleshooting import to_pg_table_name
 
 EVAL_DIR = Path(__file__).parent
 GOLDEN_FILE = EVAL_DIR / "followup_golden.json"
 RESULTS_DIR = EVAL_DIR / "results"
 DB_TARGET = os.getenv("EVAL_DB_TARGET", "docker")
-CFG = load_config(overrides=[f"store.target={DB_TARGET}", "llm.provider=claude", "conversation.followup_mode=react"])
+CFG = load_config(overrides=[f"store.target={DB_TARGET}", "llm.provider=claude", "conversation.followup_mode=react",
+                                  "checks.ask_version=false", "checks.ticket_check=false", "checks.document_check=false"])   # the eval measures the follow-up agent, not the checks
 INCIDENT_SYMPTOM = "Aurora MySQL reader replica lag spiked during the month-end reports"
 THRESHOLDS = {"tool_selection_rate": 0.8, "tool_args_rate": 0.8, "answer_rate": 0.8, "hedge_rate": 0.8, "round_cap_rate": 1.0}
 
@@ -35,21 +39,37 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def golden_cases(table: str) -> list[dict]:
+    """The golden file names tickets by their seed keys (DBRE-118); Jira gave the ingested tickets keys of its own and kept the
+    seed key as the label seed-<KEY>. Every seed key that has a ticket is swapped for the Jira key, in one pass; a key with no
+    ticket (the mistyped and not-a-reference cases) stays as written."""
+    with build_pg_connection(register_vec=False, db_target=DB_TARGET, tenant_id=current_tenant()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT DISTINCT metadata->>'jira_ref', metadata->'labels' FROM {table} WHERE metadata ? 'jira_ref';")
+            rows = cur.fetchall()
+    to_jira = {label[5:]: ref for ref, labels in rows for label in (labels or []) if label.startswith("seed-")}
+    text = GOLDEN_FILE.read_text()
+    return json.loads(re.sub(r"\bDBRE-\d+\b", lambda m: to_jira.get(m.group(0), m.group(0)), text))
+
+
 @pytest.fixture(scope="module")
 def followup_run() -> dict:
-    status = seed_status(CFG.store)
-    if set(status.values()) != {"current"}:
-        pytest.fail(f"Stores not seeded with the current seed data ({status}). Run: python seed.py --db-target {DB_TARGET} --reset")
+    # Like the triage eval: scores only mean something against ingested data, so refuse an empty store and record what was ingested
+    fingerprint, documents = ingest_fingerprint(to_pg_table_name(CFG.store.sources_table, CFG.store.schema_name), DB_TARGET)
+    if documents == 0:
+        pytest.fail(f"Nothing ingested. Run: python -m tools.ingest --source jira|confluence --db-target {DB_TARGET}")
     graph = build_incident_graph(CFG, checkpointer=MemorySaver())
     opened = run_incident(INCIDENT_SYMPTOM, CFG, graph=graph, thread_id="base")
-    if "DBRE-118" not in opened.get("references", ""):
-        pytest.fail("The eval incident no longer approves DBRE-118; the golden questions assume it.")
+    cases = golden_cases(to_pg_table_name(CFG.store.tickets_table, CFG.store.schema_name))
+    if not any(case["tool_args"]["get_ticket"]["record_id"] in opened.get("references", "")
+               for case in cases if case["id"] == "compare-ticket"):
+        pytest.fail("The eval incident no longer approves the ticket seeded as DBRE-118; the golden questions assume it.")
 
     gate = opened["gate"]
     approved_ids = [*gate.relevant_jira_ids, *([gate.relevant_standard_id] if gate.relevant_standard_id else [])]
     judge = functools.partial(judge_hedge, approved_ids=approved_ids)
     rows = []
-    for case in json.loads(GOLDEN_FILE.read_text()):
+    for case in cases:
         thread_id = f"case-{case['id']}"   # every question starts from the same opened incident
         graph.update_state({"configurable": {"thread_id": thread_id}}, opened, as_node="guidance")
         run_followup(graph, case["question"], thread_id=thread_id)
@@ -64,7 +84,7 @@ def followup_run() -> dict:
     metrics = compute_followup_metrics(rows)
     run = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "db_target": DB_TARGET, "agent_model": CFG.conversation.agent_model, "seed_fingerprint": SEED_FINGERPRINT,
+        "db_target": DB_TARGET, "agent_model": CFG.conversation.agent_model, "seed_fingerprint": fingerprint,   # hash of the ingested documents (the key name predates ingestion)
         "incident": INCIDENT_SYMPTOM, "cases": len(rows), "metrics": metrics, "thresholds": THRESHOLDS, "rows": rows,
     }
     RESULTS_DIR.mkdir(exist_ok=True)
