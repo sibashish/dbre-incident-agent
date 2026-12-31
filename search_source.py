@@ -19,4 +19,5 @@ class SearchSource:
     heading: str = ""        # gate prompt heading; empty: the name
     id_label: str = "ID"
     max_approved: int | None = None
+    optional: bool = False   # a checkbox source: searched only when the request names it (API contract, build tracker A8)
     rule: str = "Return ONLY the IDs from these candidates that genuinely solve the specific database engine and symptom."

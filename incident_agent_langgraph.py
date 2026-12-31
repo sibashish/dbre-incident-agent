@@ -91,6 +91,8 @@ class IncidentState(TypedDict, total=False):
     """What flows between the nodes; each node returns only the keys it sets."""
     tenant_id: str                                      # whose incident this is; every search and every later run on the thread uses it
     symptom: str
+    chosen_sources: list[str]                           # input: the optional (checkbox) sources the request ticked
+    searched: list[str]                                 # the sources this incident searched: every non-optional one plus the ticked ones
     engine: str | None
     engine_version: str | None                          # from the symptom, the inventory or the engineer's answer; None = unknown
     cluster: str | None                                 # the inventory cluster the symptom names, if exactly one
@@ -258,14 +260,20 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
             return "no_incident"
         return "ask" if cfg.conversation.followup_mode == "react" else "followup"
 
+    def active_sources(state: IncidentState) -> list[SearchSource]:
+        """Every non-optional source plus the optional ones the request ticked."""
+        chosen = set(state.get("chosen_sources") or [])
+        return [source for source in sources if not source.optional or source.name in chosen]
+
     def plan(state: IncidentState) -> IncidentState:
-        """Engine detection: the one thing every search needs to agree on."""
+        """Engine detection: the one thing every search needs to agree on; and which sources this incident searches."""
         engine_on = cfg.retrieval.engine_filter.enabled
-        return {"engine": detect_engine_family(state["symptom"]) if engine_on else None}
+        return {"engine": detect_engine_family(state["symptom"]) if engine_on else None,
+                "searched": [source.name for source in active_sources(state)]}
 
     def fan_out(state: IncidentState) -> list[Send]:
-        """One search_source branch per source; LangGraph runs them in parallel."""
-        return [Send("search_source", {**state, "source": source}) for source in sources]
+        """One search_source branch per searched source; LangGraph runs them in parallel."""
+        return [Send("search_source", {**state, "source": source}) for source in active_sources(state)]
 
     def search_source(state: IncidentState) -> IncidentState:
         source = state["source"]
@@ -279,7 +287,7 @@ def build_incident_graph(cfg: AppConfig, with_guidance: bool = True, sources: li
         """RelevanceCheck: database issue or not, which tickets solve it, at most one playbook."""
         decision = check_relevance(
             state["symptom"],
-            sources=sources,
+            sources=active_sources(state),
             hits=state["hits"],
             implementation=cfg.gate.implementation,
             langchain_model=cfg.gate.langchain_model,
@@ -549,10 +557,11 @@ def continue_incident(graph, thread_id: str) -> IncidentState:
     return invoke_graph(graph, None, thread_id)
 
 
-def run_incident(symptom: str, cfg: AppConfig, graph=None, thread_id: str = "incident-1") -> IncidentState:
-    """One incident through the graph (Sections 1 and 2). Pass a graph built with a checkpointer to ask follow-ups later."""
+def run_incident(symptom: str, cfg: AppConfig, graph=None, thread_id: str = "incident-1", chosen_sources: list[str] | None = None) -> IncidentState:
+    """One incident through the graph (Sections 1 and 2). Pass a graph built with a checkpointer to ask follow-ups later.
+    chosen_sources: the optional (checkbox) sources to search as well; the choice is part of the graph input, so it is in the trace."""
     graph = graph or build_incident_graph(cfg)
-    return invoke_graph(graph, {"symptom": symptom, "tenant_id": current_tenant()}, thread_id)
+    return invoke_graph(graph, {"symptom": symptom, "tenant_id": current_tenant(), "chosen_sources": chosen_sources or []}, thread_id)
 
 
 def pending_question(state: dict) -> dict | None:

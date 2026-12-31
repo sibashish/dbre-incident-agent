@@ -73,7 +73,7 @@ def test_a_crash_inside_a_run_fails_that_run_and_the_worker_goes_on(monkeypatch)
     import incident_runs
     calls = []
 
-    def flaky(symptom, cfg, graph, thread_id):
+    def flaky(symptom, cfg, graph, thread_id, sources=None):
         calls.append(symptom)
         if len(calls) == 1:
             raise RuntimeError("provider down")

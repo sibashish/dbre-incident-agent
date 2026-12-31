@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from config import AppConfig
+from contract import AnswerResponse, BoxResponse, SourcesResponse, UnknownBox, build_answer, build_box, check_chosen, list_sources
 from helper.checkpoint_helper import build_checkpointer
 from incident_runs import (
     IncidentResponse,
@@ -126,10 +127,40 @@ def create_app(cfg: AppConfig | None = None, graph=None, run_store=None) -> Fast
     @app.post("/incidents", response_model=IncidentResponse, status_code=201, responses={202: {"model": RunAccepted}})
     def create_incident(body: SymptomRequest, request: Request, mode: Mode = MODE, tenant: str = Depends(tenant_of_request)):
         thread_id = new_thread_id()
+        try:
+            chosen = check_chosen(request.app.state.cfg, body.sources)
+        except UnknownBox as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
         if mode == "async":
-            return queue(request, tenant, "incident", thread_id, {"symptom": body.symptom})
+            return queue(request, tenant, "incident", thread_id, {"symptom": body.symptom, "sources": chosen})
         with tenant_scope(tenant):
-            return start_incident(body.symptom, request.app.state.cfg, request.app.state.graph, thread_id)
+            return start_incident(body.symptom, request.app.state.cfg, request.app.state.graph, thread_id, chosen)
+
+    @app.get("/sources", response_model=SourcesResponse)
+    def get_sources(request: Request, tenant: str = Depends(tenant_of_request)) -> SourcesResponse:
+        """The boxes of the screen: the always-searched ones and the ones with a checkbox."""
+        return list_sources(request.app.state.cfg)
+
+    @app.get("/incidents/{thread_id}/boxes/{box}", response_model=BoxResponse)
+    def get_box(thread_id: str, box: str, request: Request, tenant: str = Depends(tenant_of_request)) -> BoxResponse:
+        """One box of the left side: its records as stored, with the check beside the one that was checked."""
+        with tenant_scope(tenant):
+            try:
+                return build_box(thread_id, box, saved_state(request.app.state.graph, thread_id), request.app.state.cfg)
+            except RunError as error:
+                raise failing(error) from None
+            except UnknownBox as error:
+                raise HTTPException(status_code=404, detail=str(error)) from None
+
+    @app.get("/incidents/{thread_id}/answer", response_model=AnswerResponse)
+    def get_answer(thread_id: str, request: Request, tenant: str = Depends(tenant_of_request)) -> AnswerResponse:
+        """The right side: the AI answer, labelled by the page as not checked against the internal records."""
+        with tenant_scope(tenant):
+            try:
+                state = saved_state(request.app.state.graph, thread_id)
+            except RunError as error:
+                raise failing(error) from None
+            return build_answer(thread_id, state, request.app.state.cfg)
 
     @app.get("/incidents/{thread_id}", response_model=IncidentResponse)
     def get_incident(thread_id: str, request: Request, tenant: str = Depends(tenant_of_request)) -> IncidentResponse:

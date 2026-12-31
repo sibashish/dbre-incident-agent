@@ -18,6 +18,7 @@ MAX_TEXT_CHARS = 4000
 
 class SymptomRequest(BaseModel):
     symptom: str = Field(min_length=3, max_length=MAX_TEXT_CHARS)
+    sources: list[str] = Field(default_factory=list, max_length=20, description="The boxes with a checkbox that are ticked (GET /sources); the always-searched boxes need no entry.")
 
 
 class MessageRequest(BaseModel):
@@ -104,8 +105,8 @@ def saved_state(graph, thread_id: str) -> dict:
     return state
 
 
-def start_incident(symptom: str, cfg: AppConfig, graph, thread_id: str) -> IncidentResponse:
-    state = run_incident(symptom, cfg, graph=graph, thread_id=thread_id)
+def start_incident(symptom: str, cfg: AppConfig, graph, thread_id: str, sources: list[str] | None = None) -> IncidentResponse:
+    state = run_incident(symptom, cfg, graph=graph, thread_id=thread_id, chosen_sources=sources)
     return to_incident_response(thread_id, state, pending_question(state))
 
 
@@ -172,7 +173,7 @@ def _execute(run: dict, cfg: AppConfig, graph) -> dict:
             return MessageResponse(thread_id=thread_id, reply=state.get("reply") or "").model_dump()
         return to_incident_response(thread_id, state, pending_question(state)).model_dump()
     if kind == "incident":
-        response = start_incident(payload["symptom"], cfg, graph, thread_id)
+        response = start_incident(payload["symptom"], cfg, graph, thread_id, payload.get("sources"))
     elif kind == "version":
         response = answer_version(payload["version"], graph, thread_id)
     elif kind == "message":
