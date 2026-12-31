@@ -519,10 +519,13 @@ run_label: contextvars.ContextVar[str | None] = contextvars.ContextVar("run_labe
 
 def invoke_graph(graph, graph_input, thread_id: str):
     """graph.invoke on the thread, stoppable between steps by the current run_control (raises GraphDrained). The run's id
-    goes into the checkpoint metadata, so a later attempt can tell which run left steps pending."""
-    config = {"configurable": {"thread_id": thread_id}, "metadata": {"run_id": run_label.get()}}
+    goes into the checkpoint metadata, so a later attempt can tell which run left steps pending. The tenant goes there too and
+    into the trace tags (build tracker A10)."""
+    tenant = current_tenant()
+    # metadata and tags go to the LangSmith run and every child run under it (the `@traceable` steps too): filter traces by tenant
+    config = {"configurable": {"thread_id": thread_id}, "metadata": {"run_id": run_label.get(), "tenant_id": tenant}, "tags": [f"tenant:{tenant}"]}
     owner = graph.get_state({"configurable": {"thread_id": thread_id}}).values.get("tenant_id") if graph.checkpointer else None
-    if owner is not None and owner != current_tenant():
+    if owner is not None and owner != tenant:
         raise PermissionError(f"Thread {thread_id} belongs to another tenant.")   # callers answer 404: never confirm the thread exists
     return graph.invoke(graph_input, config=config, control=run_control.get())
 
