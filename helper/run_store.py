@@ -45,16 +45,27 @@ class PostgresRunStore:
                     started_at TIMESTAMPTZ,
                     finished_at TIMESTAMPTZ,
                     heartbeat_at TIMESTAMPTZ,
-                    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE
+                    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+                    idempotency_key TEXT
                 );""")
+            conn.execute(f"ALTER TABLE {self.table} ADD COLUMN IF NOT EXISTS idempotency_key TEXT;")   # tables made before A16
+            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {self.table.replace('.', '_')}_idem ON {self.table} (idempotency_key) "
+                         f"WHERE idempotency_key IS NOT NULL;")
             conn.execute(f"CREATE INDEX IF NOT EXISTS {self.table.replace('.', '_')}_status_seq ON {self.table} (status, seq);")
             conn.commit()
 
-    def enqueue(self, kind: str, thread_id: str, payload: dict) -> str:
+    def enqueue(self, kind: str, thread_id: str, payload: dict, idempotency_key: str | None = None) -> str:
+        """Queues a run and returns its id. With an `idempotency_key` that was used before, nothing is queued and the id of
+        the first run comes back: a client that retries a request it did not see the answer to does not start a second job."""
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         with self._connect() as conn:
-            conn.execute(f"INSERT INTO {self.table} (run_id, thread_id, kind, payload) VALUES (%s, %s, %s, %s);",
-                         (run_id, thread_id, kind, Jsonb(payload)))
+            with conn.cursor() as cur:
+                cur.execute(f"INSERT INTO {self.table} (run_id, thread_id, kind, payload, idempotency_key) VALUES (%s, %s, %s, %s, %s) "
+                            f"ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING run_id;",
+                            (run_id, thread_id, kind, Jsonb(payload), idempotency_key))
+                if cur.fetchone() is None:
+                    cur.execute(f"SELECT run_id FROM {self.table} WHERE idempotency_key = %s;", (idempotency_key,))
+                    run_id = cur.fetchone()[0]
             conn.commit()
         return run_id
 
@@ -170,13 +181,17 @@ class InMemoryRunStore:
     def setup(self) -> None:
         pass
 
-    def enqueue(self, kind: str, thread_id: str, payload: dict) -> str:
+    def enqueue(self, kind: str, thread_id: str, payload: dict, idempotency_key: str | None = None) -> str:
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         with self._lock:
+            if idempotency_key is not None:
+                for row in self.rows.values():
+                    if row.get("idempotency_key") == idempotency_key:
+                        return row["run_id"]
             self.rows[run_id] = {"run_id": run_id, "thread_id": thread_id, "kind": kind, "status": "queued", "payload": payload,
                                  "result": None, "error": None, "attempts": 0, "worker_id": None, "seq": next(self._seq),
                                  "created_at": _now(), "started_at": None, "finished_at": None, "heartbeat_at": None,
-                                 "cancel_requested": False}
+                                 "cancel_requested": False, "idempotency_key": idempotency_key}
         return run_id
 
     def claim(self, worker_id: str) -> dict | None:

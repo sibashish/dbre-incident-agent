@@ -205,3 +205,14 @@ def test_postgres_store_cancel_heartbeat_release_and_watchdog(pg_store):
     assert pg_store.requeue_stale(60, 3) == {"requeued": [lost], "failed": [hopeless]}
     assert pg_store.get(lost)["status"] == "queued" and pg_store.get(hopeless)["status"] == "failed"
     assert pg_store.requeue_stale(60, 3) == {"requeued": [], "failed": []}
+
+
+@needs_db
+def test_postgres_store_returns_the_first_run_for_a_repeated_idempotency_key(pg_store):
+    first = pg_store.enqueue("incident", "t1", {"symptom": "a"}, idempotency_key="k1")
+    assert pg_store.enqueue("incident", "t9", {"symptom": "other"}, idempotency_key="k1") == first
+    other = pg_store.enqueue("incident", "t2", {}, idempotency_key="k2")
+    no_key_a, no_key_b = pg_store.enqueue("incident", "t3", {}), pg_store.enqueue("incident", "t4", {})
+    assert len({first, other, no_key_a, no_key_b}) == 4
+    with pg_store._connect() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {pg_store.table}").fetchone()[0] == 4

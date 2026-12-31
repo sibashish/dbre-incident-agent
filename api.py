@@ -6,7 +6,7 @@ as the CLI, so a thread started here can be reopened with `--resume <thread>` an
     uvicorn api:app --port 8000        # then open http://localhost:8000/docs
 
 The POST endpoints answer at once (201 or 200), or with `?mode=async` queue the request (202 and a run id) for a worker
-(`python worker.py`); poll GET /runs/{run_id}, cancel with POST /runs/{run_id}/cancel. Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /healthz.
+(`python worker.py`); poll GET /runs/{run_id}, cancel with POST /runs/{run_id}/cancel. An `Idempotency-Key` header on a queued POST makes a retry return the first run instead of starting another. Set INCIDENT_API_KEY to require an `X-API-Key` header on every endpoint except /healthz.
 LangSmith tracing needs no code here: LANGSMITH_TRACING=true, LANGSMITH_API_KEY and LANGSMITH_PROJECT in the environment.
 """
 import hmac
@@ -80,8 +80,10 @@ def create_app(cfg: AppConfig | None = None, graph=None, run_store=None) -> Fast
         store = request.app.state.run_store
         if store is None:
             raise HTTPException(status_code=503, detail="Queued runs need the control database: set control.target to docker or aurora.")
-        run_id = store.enqueue(kind, thread_id, payload)
-        accepted = RunAccepted(run_id=run_id, thread_id=thread_id, status="queued")
+        key = request.headers.get("Idempotency-Key")
+        run_id = store.enqueue(kind, thread_id, payload, idempotency_key=key)
+        run = store.get(run_id)      # a repeated key answers with the first run, whatever this request carried
+        accepted = RunAccepted(run_id=run_id, thread_id=run["thread_id"], status=run["status"])
         return JSONResponse(accepted.model_dump(), status_code=202, headers={"Location": f"/runs/{run_id}"})
 
     def thread_must_exist(request: Request, thread_id: str) -> None:
